@@ -710,8 +710,14 @@ fn safe_mode_refuses_the_default_store_however_it_is_named() {
     }
     assert!(!d.path().join("gone").exists() && !d.path().join("copy.db").exists());
 
+    // Nor is anything else in its folder used.
+    for way in ["home/.floor", "home/.floor/other.db", "home/.FLOOR/new/other.db", "folder/other.db"] {
+        refused(Some(&d.path().join(way)));
+    }
+    assert!(!home.join(".floor/other.db").exists() && !home.join(".floor/new").exists());
+
     std::os::unix::fs::symlink("linked.db", d.path().join("to-copy.db")).unwrap();
-    for copy in ["copy.db", "new/folder/copy.db", "folder/../beside.db", "to-copy.db"] {
+    for copy in ["copy.db", "new/folder/copy.db", "folder/../beside.db", "to-copy.db", "home/.floor-2/copy.db"] {
         let o = safe(Some(&d.path().join(copy)), &["who"]);
         assert!(o.status.success(), "a copy is fine: {copy}: {}", text(&o));
     }
@@ -723,10 +729,13 @@ fn safe_mode_refuses_the_default_store_however_it_is_named() {
         });
     }
     // From another folder, the default store would be somewhere else.
-    let mut c = floor(&folder, &["who"]);
-    c.env("HOME", "home").env("FLOOR_DB", d.path().join("other.db")).env("MILLRYTE_SAFE_MODE", "1");
-    let o = c.output().unwrap();
-    assert!(!o.status.success() && text(&o).contains("safe mode: HOME"), "{}", text(&o));
+    for home in [None, Some(""), Some("home")] {
+        let mut c = floor(&folder, &["who"]);
+        c.env_remove("HOME").env("FLOOR_DB", d.path().join("other.db")).env("MILLRYTE_SAFE_MODE", "1");
+        home.map(|h| c.env("HOME", h));
+        let o = c.output().unwrap();
+        assert!(!o.status.success() && text(&o).contains("safe mode: HOME"), "{home:?}: {}", text(&o));
+    }
     assert!(!d.path().join("other.db").exists());
 
     let mut c = floor(d.path(), &["serve", "--from-app"]);
