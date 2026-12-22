@@ -668,6 +668,8 @@ fn safe_mode_refuses_the_default_store_however_it_is_named() {
         "nowhere/../home/.floor/floor.db",
         "home-link/.floor/floor.db",
         "home-link/../home/.floor/floor.db",
+        "home/.\u{fb02}oor/\u{fb02}oor.db",
+        "home/.f\u{fb02}/../.floor/floor.db",
     ]
     .iter()
     .flat_map(|w| [PathBuf::from(w), d.path().join(w)])
@@ -700,8 +702,19 @@ fn safe_mode_refuses_the_default_store_however_it_is_named() {
     refused(Some(&hard));
     assert_eq!(std::fs::read(&real).unwrap(), before);
 
-    let copy = d.path().join("copy.db");
-    assert!(safe(Some(&copy), &["who"]).status.success(), "a copy is fine");
+    // It cannot be told where these lead.
+    std::os::unix::fs::symlink("round.db", d.path().join("round.db")).unwrap();
+    for way in ["round.db", "gone/../copy.db", "hard.db/copy.db"] {
+        refused(Some(&d.path().join(way)));
+        assert!(text(&safe(Some(&d.path().join(way)), &["who"])).contains("it is not clear where FLOOR_DB leads"));
+    }
+    assert!(!d.path().join("gone").exists() && !d.path().join("copy.db").exists());
+
+    std::os::unix::fs::symlink("linked.db", d.path().join("to-copy.db")).unwrap();
+    for copy in ["copy.db", "new/folder/copy.db", "folder/../beside.db", "to-copy.db"] {
+        let o = safe(Some(&d.path().join(copy)), &["who"]);
+        assert!(o.status.success(), "a copy is fine: {copy}: {}", text(&o));
+    }
     for off in ["", "0"] {
         let mut c = floor(d.path(), &["who"]);
         ok({

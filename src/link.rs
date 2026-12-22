@@ -161,7 +161,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     extern "C" {
         static _xpc_type_connection: c_void;
@@ -195,11 +195,17 @@ mod tests {
                     return;
                 }
                 let (peer, note) = (xpc_retain(peer) as usize, note.clone());
+                let hello = std::cell::RefCell::new(None);
                 let heard = RcBlock::new(move |m: Obj| {
                     if !xpc::is_message(m) {
+                        if let Some((ticket, at)) = hello.take() {
+                            let at: Instant = at;
+                            note(&format!("closed {ticket} after {} ms", at.elapsed().as_millis()));
+                        }
                         return;
                     }
                     let ticket = xpc::text(m, c"ticket").unwrap_or_default();
+                    hello.replace(Some((ticket.clone(), Instant::now())));
                     note(&format!("hello {ticket} from {}", xpc::text(m, c"tool").unwrap_or_default()));
                     if let Some(link) = xpc::text(m, c"link") {
                         note(&format!("told {link}"));
@@ -281,15 +287,18 @@ mod tests {
     #[test]
     fn no_app_is_an_answer_every_time() {
         let (tx, rx) = mpsc::channel();
-        for i in 0..500 {
-            let tx = tx.clone();
-            let nobody = format!("test.floor.{}.nobody", std::process::id());
-            xpc::offer(&nobody, super::APP, &format!("T{i}"), LINK.into(), move |why| {
-                tx.send(why.to_string()).unwrap()
-            });
-        }
-        for _ in 0..500 {
-            assert_eq!(rx.recv_timeout(Duration::from_secs(4)).unwrap(), "the app is not there");
+        let nobody = format!("test.floor.{}.nobody", std::process::id());
+        // In rounds, so that it does not ask macOS for everything at once.
+        for i in 0..5 {
+            for j in 0..40 {
+                let tx = tx.clone();
+                xpc::offer(&nobody, super::APP, &format!("T{i}.{j}"), LINK.into(), move |why| {
+                    tx.send(why.to_string()).unwrap()
+                });
+            }
+            for _ in 0..40 {
+                assert_eq!(rx.recv_timeout(Duration::from_secs(4)).unwrap(), "the app is not there");
+            }
         }
         assert!(rx.try_recv().is_err(), "each says so once");
     }
@@ -317,6 +326,16 @@ mod tests {
         assert!(app.heard().contains(&format!("got {LINK}")), "{}", app.heard());
         assert_eq!(app.heard().matches("hello T1 from floor").count(), 1);
         assert!(!app.heard().contains("told"), "the hello holds no link");
+        // Closed too early, a link can get lost. The app's own clock shows it with one tool, and needs no crowd.
+        let heard = (0..20)
+            .map(|_| {
+                std::thread::sleep(Duration::from_millis(100));
+                app.heard()
+            })
+            .find(|h| h.contains("closed T1"))
+            .unwrap_or_else(|| app.heard());
+        let open = heard.split("closed T1 after ").nth(1).and_then(|s| s.split(' ').next()?.parse::<u64>().ok());
+        assert!(open >= Some(3000), "it stays open after the reply: {heard}");
         let before = app.heard().matches("THE-SECRET").count();
         assert_eq!(offer(&app, "T2").as_deref(), Some("the app did not answer"));
         assert_eq!(app.heard().matches("THE-SECRET").count(), before, "it asked with another ticket");
