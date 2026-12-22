@@ -722,6 +722,13 @@ fn safe_mode_refuses_the_default_store_however_it_is_named() {
             c
         });
     }
+    // From another folder, the default store would be somewhere else.
+    let mut c = floor(&folder, &["who"]);
+    c.env("HOME", "home").env("FLOOR_DB", d.path().join("other.db")).env("MILLRYTE_SAFE_MODE", "1");
+    let o = c.output().unwrap();
+    assert!(!o.status.success() && text(&o).contains("safe mode: HOME"), "{}", text(&o));
+    assert!(!d.path().join("other.db").exists());
+
     let mut c = floor(d.path(), &["serve", "--from-app"]);
     c.env("HOME", &home).env("FLOOR_DB", &link).env("MILLRYTE_SAFE_MODE", "1");
     let (code, said) = App::start_as(c, "floor", true).ended_by_itself();

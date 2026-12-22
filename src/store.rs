@@ -192,13 +192,17 @@ fn store_path() -> Res<PathBuf> {
     let told = std::env::var_os("FLOOR_DB").map(PathBuf::from);
     if update::safe_mode() {
         let refuse = |why: &str| Err(Refused(format!("safe mode: {why}. Set FLOOR_DB to a copy")).into());
+        let usual = default_path()?;
+        if !usual.is_absolute() {
+            return Err(Refused("safe mode: HOME does not say where the default store is".into()).into());
+        }
         match &told {
             None => return refuse("no store was named, and the default one is not used"),
             // SQLite reads these as addresses, which could name any file.
             Some(p) if p.as_os_str().is_empty() || p.to_string_lossy().starts_with("file:") => {
                 return refuse("FLOOR_DB is not a plain path")
             }
-            Some(p) => match same_file(p, &default_path()?) {
+            Some(p) => match same_file(p, &usual) {
                 Some(false) => {}
                 Some(true) => return refuse("this is the default store"),
                 None => return refuse("it is not clear where FLOOR_DB leads"),
