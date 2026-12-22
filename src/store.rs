@@ -894,9 +894,20 @@ impl Store {
             }
             Ok(shown) if shown.contains(&id) => "It is among the lessons for new sessions.".into(),
             Ok(_) => {
-                format!("It is not among the lessons for new sessions, which are the newest {LESSONS} from the shared all/ topics.")
+                format!("It is not among the lessons for new sessions, which are the newest {LESSONS} in open threads of the shared all/ topics.")
             }
         }
+    }
+
+    /// The lessons in a closed thread leave the file at once, and come back if it is reopened. Closing is how the user
+    /// takes a wrong lesson out, so here trouble with the file is an error. Doing it again tries again.
+    fn thread_changed(&self, id: i64) -> Result<(), String> {
+        let sql = "SELECT EXISTS(SELECT 1 FROM lessons l JOIN entries e ON e.id=l.entry_id
+                   WHERE COALESCE(e.root,e.id)=(SELECT COALESCE(root,id) FROM entries WHERE id=?1))";
+        let any = self.db.query_row(sql, [id], |r| r.get::<_, bool>(0));
+        any.map_err(Into::into).and_then(|any| if any { self.write_lessons().map(|_| ()) } else { Ok(()) }).map_err(
+            |e| format!("new sessions may still see its lessons as before. The file could not be written: {e}"),
+        )
     }
 
     /// Where the lessons are kept for programs that must not wait for the Floor. Only a store called `floor.db` writes
@@ -918,7 +929,8 @@ impl Store {
         let _lock = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let lessons = self.rows(
             "SELECT e.id,l.at,t.name,e.body FROM lessons l JOIN entries e ON e.id=l.entry_id JOIN topics t ON t.id=e.topic_id
-             WHERE substr(t.name,1,4)='all/' ORDER BY l.id DESC LIMIT ?1",
+             WHERE substr(t.name,1,4)='all/' AND NOT EXISTS (SELECT 1 FROM closed c WHERE c.root=COALESCE(e.root,e.id))
+             ORDER BY l.id DESC LIMIT ?1",
             [LESSONS],
             |r| {
                 Ok(json!({ "id": r.get::<_, i64>(0)?, "at": r.get::<_, String>(1)?, "topic": r.get::<_, String>(2)?,
@@ -951,6 +963,7 @@ impl Store {
             "INSERT OR REPLACE INTO closed (root,by_whom,why) VALUES (?1,?2,?3)",
             params![root, by, why.trim()],
         )?;
+        self.thread_changed(root).map_err(|e| format!("closed thread #{root}, but {e}"))?;
         Ok(json!({ "message": format!("Closed thread #{root}. It can still be read.") }))
     }
 
@@ -958,6 +971,7 @@ impl Store {
         let n = self
             .db
             .execute("DELETE FROM closed WHERE root=(SELECT COALESCE(root,id) FROM entries WHERE id=?1)", [id])?;
+        self.thread_changed(id).map_err(|e| format!("the thread is open, but {e}"))?;
         Ok(json!({ "message": if n > 0 { "Reopened." } else { "That thread is not closed." } }))
     }
 

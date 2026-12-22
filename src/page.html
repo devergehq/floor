@@ -29,7 +29,7 @@ function state(){$('m').textContent=!data.signed_in?(said?said[0].toUpperCase()+
 :data.changes?'':'Updating. Threads can be closed and reopened again in a moment.'}
 // Sends a change. If it is refused, what was typed stays and the reason shows beside it.
 const act=(u,b,k,e,done)=>async()=>{k.disabled=true;e.textContent='';try{await post(u,b());done?.();last='';go()}catch(x){e.textContent=x.message}k.disabled=false};
-function one(e,c){const a=E('div','',c);a.append(E('small',`#${e.id} · ${e.project}/${e.area} · ${when(e.created_at)}${e.kind!='say'&&e.kind!='reply'?' · '+e.kind:''}${e.item?' · '+e.item:''}${e.supersedes?' replaces '+e.supersedes:''}`),E('p',e.body));
+function one(e,c){const a=E('div','',c);a.append(E('small',`#${e.id} · ${e.project}/${e.area} · ${when(e.created_at)}${e.kind!='say'&&e.kind!='reply'?' · '+e.kind:''}${e.item?' · '+e.item:''}${e.supersedes?' replaces '+e.supersedes:''}`),E('p',e.body));if(e.lesson)a.firstChild.append(E('b',' · Lesson','u'));
 if(e.evidence)a.append(E('small','Evidence: '+e.evidence));if(e.reason)a.append(E('p','Sent to '+e.reason).cloneNode(true));for(const u of e.useful)a.append(E('p','Useful to '+u,'u'));return a}
 function draw(){$('s').replaceChildren(...(data.frozen.length?[E('b','Frozen: '+data.frozen.map(x=>x=='*'?'every project':x).join(', '))]:[]),...Object.entries(data.stats).filter(([,v])=>v).map(([k,v])=>E('span',v+' '+k)));
 const item=(k,n,d)=>{const b=E('button',n);b.append(E('small',d));b.setAttribute('aria-pressed',pick==k);b.onclick=()=>{pick=k;draw();used()};return b};

@@ -380,6 +380,36 @@ fn only_the_real_store_writes_the_real_lessons_file_and_only_its_user_can_read_i
 }
 
 #[test]
+fn closing_a_thread_takes_its_lessons_out_of_the_file_at_once() {
+    let f = Floor::team();
+    let file = f.0.path().join("f.db.lessons.json");
+    f.ok("ui", &["say", "chat"]);
+    f.ok("", &["close", "1", "--why", "done"]);
+    assert!(!file.exists(), "closing a thread without lessons writes nothing");
+    f.ok("ui", &["say", "wrong", "--lesson"]);
+    f.ok("api", &["reply", "2", "wrong too", "--lesson"]);
+    f.ok("ui", &["say", "right", "--lesson"]);
+    f.ok("", &["close", "3", "--why", "not true"]);
+    assert_eq!(lesson_ids(&file), [4]);
+    let said = f.ok("ui", &["lesson", "2"]);
+    assert!(said["message"].as_str().unwrap().contains("not among"), "{said}");
+    assert_eq!(lesson_ids(&file), [4]);
+    f.ok("", &["reopen", "3"]);
+    assert_eq!(lesson_ids(&file), [4, 3, 2]);
+
+    // The user means it to be gone, so they are told if it is not, and closing it again tries again.
+    let good = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let said = f.err("", &["close", "2", "--why", "not true"]);
+    assert!(said.contains("closed thread #2, but") && said.contains("could not be written: "), "{said}");
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, good).unwrap();
+    f.ok("", &["close", "2", "--why", "not true"]);
+    assert_eq!(lesson_ids(&file), [4]);
+}
+
+#[test]
 fn a_store_from_before_lessons_gets_them() {
     let f = Floor::team();
     f.ok("ui", &["say", "old"]);
@@ -532,7 +562,7 @@ fn mcp_lists_its_tools_and_every_one_of_them_works() {
 #[test]
 fn the_page_closes_threads_only_for_itself_and_only_when_signed_in() {
     let f = Floor::team();
-    f.ok("ui", &["say", "soup"]);
+    f.ok("ui", &["say", "soup", "--lesson"]);
     let mut serve = f.cmd("", &["serve", "--port", "0", "--hostname", "app.floor.local"]);
     let (mut c, said) = on_a_terminal(&mut serve, "https://app.floor.local/#sign-in=");
     let addr = said.split("http://").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
@@ -578,6 +608,8 @@ fn the_page_closes_threads_only_for_itself_and_only_when_signed_in() {
     assert!(got[6].starts_with("HTTP/1.1 200"), "{}", got[6]);
     assert!(got[7].starts_with("HTTP/1.1 200"), "{}", got[7]);
     assert!(f.err("api", &["reply", "1", "x"]).contains("off topic"));
+    assert!(got[5].contains("\"lesson\":true"), "the page marks it: {}", got[5]);
+    assert!(lesson_ids(&f.0.path().join("f.db.lessons.json")).is_empty(), "closing it on the page takes it out");
 }
 
 /// Runs it with its output on a terminal, until it has said this.
