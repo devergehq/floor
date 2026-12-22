@@ -192,10 +192,10 @@ fn store_path() -> Res<PathBuf> {
     let told = std::env::var_os("FLOOR_DB").map(PathBuf::from);
     if update::safe_mode() {
         let refuse = |why: &str| Err(Refused(format!("safe mode: {why}. Set FLOOR_DB to a copy")).into());
-        let usual = default_path()?;
-        if !usual.is_absolute() {
+        if !std::env::var("HOME").is_ok_and(|h| Path::new(&h).is_absolute()) {
             return Err(Refused("safe mode: HOME does not say where the default store is".into()).into());
         }
+        let usual = default_path()?;
         match &told {
             None => return refuse("no store was named, and the default one is not used"),
             // SQLite reads these as addresses, which could name any file.
@@ -203,7 +203,11 @@ fn store_path() -> Res<PathBuf> {
                 return refuse("FLOOR_DB is not a plain path")
             }
             Some(p) => match same_file(p, &usual) {
-                Some(false) => {}
+                Some(false) => match is_in(p, usual.parent().ok_or("the default store has no folder")?) {
+                    Some(false) => {}
+                    Some(true) => return refuse("this is in the default store's folder"),
+                    None => return refuse("it is not clear where FLOOR_DB leads"),
+                },
                 Some(true) => return refuse("this is the default store"),
                 None => return refuse("it is not clear where FLOOR_DB leads"),
             },
@@ -221,12 +225,30 @@ fn file_id(p: &Path) -> Option<(u64, u64)> {
 fn same_file(a: &Path, b: &Path) -> Option<bool> {
     match (file_id(a), file_id(b)) {
         (Some(a), Some(b)) => Some(a == b),
-        _ => Some(place(a)? == place(b)?),
+        _ => {
+            let ((a, a_missing), (b, b_missing)) = (place(a)?, place(b)?);
+            Some(file_id(&a)? == file_id(&b)? && a_missing == b_missing)
+        }
     }
 }
 
-/// The deepest thing on the way to a path that exists, and the names still missing below it.
-fn place(p: &Path) -> Option<((u64, u64), Vec<String>)> {
+/// Whether a path is this folder or leads to something in it, there or not. None: it cannot be told.
+fn is_in(p: &Path, folder: &Path) -> Option<bool> {
+    let ((at, names), (top, missing)) = (place(p)?, place(folder)?);
+    let top = file_id(&top)?;
+    if !missing.is_empty() {
+        return Some(file_id(&at)? == top && names.ends_with(&missing));
+    }
+    for above in at.canonicalize().ok()?.ancestors() {
+        if file_id(above)? == top {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// The deepest thing on the way to a path that exists, and the names still missing below it, the last one first.
+fn place(p: &Path) -> Option<(PathBuf, Vec<String>)> {
     let mut at = PathBuf::from("/");
     let parts = |p: &Path| p.components().rev().map(|c| c.as_os_str().to_owned()).collect::<Vec<_>>();
     let mut todo = parts(&std::path::absolute(p).ok()?);
@@ -257,7 +279,7 @@ fn place(p: &Path) -> Option<((u64, u64), Vec<String>)> {
     let mut missing = Vec::new();
     loop {
         match std::fs::metadata(&at) {
-            Ok(m) => return Some(((m.dev(), m.ino()), missing)),
+            Ok(_) => return Some((at, missing)),
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(_) => return None,
         }
