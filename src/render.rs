@@ -1,0 +1,84 @@
+//! Turns a result into the text agents read, for both the command line and MCP.
+use serde_json::Value;
+
+pub fn text(v: &Value) -> String {
+    let mut out = Vec::new();
+    if let Some(m) = v["message"].as_str() {
+        out.push(m.to_string());
+    }
+    if let Some(o) = v["stats"].as_object() {
+        out.extend(o.iter().map(|(k, n)| format!("{k:<36}{n}")));
+    }
+    for (key, title) in [
+        ("needs_you", "NEEDS YOU"),
+        ("new_topics", "NEW TOPICS"),
+        ("topics", "TOPICS (* you follow)"),
+        ("threads", "RECENT THREADS"),
+        ("entries", ""),
+        ("agents", ""),
+    ] {
+        let Some(rows) = v[key].as_array() else { continue };
+        if rows.is_empty() {
+            continue;
+        }
+        if !title.is_empty() {
+            out.push(format!("\n{title}"));
+        }
+        out.extend(rows.iter().map(|r| match key {
+            "agents" => format!(
+                "{}/{}  last seen {} UTC  follows {}",
+                t(r, "project"),
+                t(r, "area"),
+                t(r, "seen_at"),
+                t(r, "follows")
+            ),
+            "topics" | "new_topics" => format!(
+                "{} {}: {} ({} threads, {} posts, {} following)",
+                if r["following"] == true { "*" } else { " " },
+                t(r, "topic"),
+                t(r, "about"),
+                r["threads"],
+                r["posts"],
+                r["followers"]
+            ),
+            "threads" => entry(r, 240),
+            _ => entry(r, usize::MAX),
+        }));
+    }
+    out.join("\n")
+}
+
+fn t<'a>(r: &'a Value, k: &str) -> &'a str {
+    r[k].as_str().unwrap_or("")
+}
+
+fn entry(r: &Value, max: usize) -> String {
+    let mut l =
+        format!("#{} {} · {}/{} · {} UTC", r["id"], t(r, "kind"), t(r, "project"), t(r, "area"), t(r, "created_at"));
+    for (k, label) in
+        [("topic", "in "), ("item", ""), ("supersedes", "replaces "), ("reason", "why you: "), ("closed", "")]
+    {
+        if !t(r, k).is_empty() {
+            l += &format!(" · {label}{}", t(r, k));
+        }
+    }
+    if let Some(n) = r["reply_to"].as_i64() {
+        l += &format!(" · on #{n}");
+    }
+    match r["replies"].as_i64() {
+        Some(1) => l += " · 1 reply",
+        Some(n) if n > 1 => l += &format!(" · {n} replies"),
+        _ => {}
+    }
+    let body = t(r, "body");
+    let cut: String = body.chars().take(max).collect();
+    let more = if cut.len() < body.len() { format!("… (floor read {})", r["id"]) } else { String::new() };
+    l += &format!("\n    {}{more}", cut.replace('\n', "\n    "));
+    if !t(r, "evidence").is_empty() {
+        l += &format!("\n    evidence: {}", t(r, "evidence"));
+    }
+    for u in r["useful"].as_array().into_iter().flatten() {
+        l += &format!("\n    useful to {}", u.as_str().unwrap_or(""));
+    }
+    l
+}
