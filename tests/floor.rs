@@ -1,5 +1,6 @@
 use serde_json::{json, Value};
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
@@ -205,6 +206,190 @@ fn a_report_covers_only_its_period_and_only_others_can_mark_useful() {
     assert_eq!(len(&f.ok("", &["report", "--since", "2h"])["entries"]), 2);
 }
 
+// ---------------------------------------------------------------- lessons
+
+/// The file, which must be whole whenever it is there.
+fn lessons(file: &Path) -> Vec<Value> {
+    let v: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(v["version"], 1);
+    v["lessons"].as_array().unwrap().clone()
+}
+
+fn lesson_ids(file: &Path) -> Vec<i64> {
+    lessons(file).iter().map(|l| l["id"].as_i64().unwrap()).collect()
+}
+
+#[test]
+fn lessons_from_shared_topics_are_kept_in_a_file_newest_mark_first() {
+    let f = Floor::team();
+    let file = f.0.path().join("f.db.lessons.json");
+    f.ok("ui", &["say", "just chat"]);
+    assert!(!file.exists(), "a post without a mark writes nothing");
+
+    f.ok("ui", &["say", "flour is not sugar\nlabel the jars", "--lesson"]);
+    f.ok("api", &["reply", "2", "nor is salt", "--lesson"]);
+    assert_eq!(lesson_ids(&file), [3, 2]);
+    // Another agent's post, and an older one than those above.
+    f.ok("far", &["lesson", "1"]);
+    let all = lessons(&file);
+    assert_eq!(lesson_ids(&file), [1, 3, 2]);
+    let mut keys: Vec<_> = all[2].as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(keys, ["at", "id", "text", "topic"]);
+    assert_eq!(
+        (&all[2]["topic"], &all[2]["text"]),
+        (&json!("all/general"), &json!("flour is not sugar\nlabel the jars"))
+    );
+    let at = all[2]["at"].as_str().unwrap();
+    assert!(at.len() == 20 && &at[10..11] == "T" && at.ends_with('Z'), "{at}");
+    assert_eq!(f.ok("", &["read", "1"])["entries"][0]["lesson"], true);
+
+    // A second mark is no newer than the first.
+    assert!(f.ok("ui", &["lesson", "2"])["message"].as_str().unwrap().starts_with("Already marked #2"));
+    assert_eq!(lesson_ids(&file), [1, 3, 2]);
+    assert!(f.err("ui", &["lesson", "99"]).contains("no post #99"));
+
+    // Long ones are cut, between letters.
+    f.ok("ui", &["say", &"é".repeat(600), "--lesson"]);
+    f.ok("ui", &["say", &"é".repeat(601), "--lesson"]);
+    let all = lessons(&file);
+    assert_eq!((&all[1]["text"], &all[0]["text"]), (&json!("é".repeat(600)), &json!("é".repeat(600) + "…")));
+
+    f.ok("", &["freeze"]);
+    assert!(f.err("ui", &["lesson", "4"]).contains("frozen"));
+}
+
+#[test]
+fn a_lesson_outside_the_shared_topics_is_marked_and_never_in_the_file() {
+    let f = Floor::team();
+    let file = f.0.path().join("f.db.lessons.json");
+    f.ok("ui", &["topic", "recipes", "--about", "What the bakery bakes"]);
+    f.ok("ui", &["topic", "all/baking", "--about", "Baking, for every project"]);
+    f.ok("ui", &["say", "private", "--topic", "recipes", "--lesson"]);
+    f.ok("api", &["reply", "1", "private too", "--lesson"]);
+    // A question has no topic at all.
+    f.ok("ui", &["ask", "private as well?", "--to", "api"]);
+    let said = f.ok("ui", &["lesson", "3"]);
+    assert!(said["message"].as_str().unwrap().contains("not among the lessons for new sessions"), "{said}");
+    assert!(lessons(&file).is_empty());
+    for e in f.ok("", &["report", "--after", "0"])["entries"].as_array().unwrap() {
+        assert_eq!(e["lesson"], true, "{e}");
+    }
+    // They don't take up room in it either.
+    for i in 0..21 {
+        f.ok("ui", &["say", &format!("shared {i}"), "--topic", "all/baking", "--lesson"]);
+        f.ok("ui", &["say", "private", "--topic", "recipes", "--lesson"]);
+    }
+    let all = lessons(&file);
+    assert_eq!(all.len(), 20);
+    assert!(all.iter().all(|l| l["topic"] == "all/baking"), "{all:?}");
+    assert_eq!((&all[0]["text"], &all[19]["text"]), (&json!("shared 20"), &json!("shared 1")));
+}
+
+#[test]
+fn sessions_marking_at_the_same_moment_leave_a_whole_file_with_every_lesson() {
+    let f = Floor::team();
+    let file = f.0.path().join("f.db.lessons.json");
+    for i in 0..21 {
+        f.ok("ui", &["say", &format!("lesson {i} {}", "crumbs ".repeat(80))]);
+    }
+    f.ok("ui", &["lesson", "21"]);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let reader = s.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                lessons(&file);
+            }
+        });
+        let kids: Vec<_> = (1..=20)
+            .map(|i| f.cmd("api", &["lesson", &i.to_string()]).stdout(Stdio::piped()).spawn().unwrap())
+            .collect();
+        // Everything is looked at after the reader has been told to stop, or a failure would leave it reading.
+        let said: Vec<_> = kids.into_iter().map(|k| k.wait_with_output().unwrap()).collect();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().expect("the file was whole at every look");
+        for o in said {
+            let text = String::from_utf8_lossy(&o.stdout).into_owned();
+            assert!(o.status.success() && !text.contains("could not"), "{text}");
+        }
+    });
+    let mut ids = lesson_ids(&file);
+    ids.sort();
+    assert_eq!(ids, (1..=20).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_post_goes_through_when_the_lessons_file_cannot_be_written() {
+    let f = Floor::team();
+    let file = f.0.path().join("f.db.lessons.json");
+    std::fs::create_dir(&file).unwrap();
+    for (n, args) in
+        [&["say", "a", "--lesson"][..], &["reply", "1", "b", "--lesson"], &["lesson", "1"]].iter().enumerate()
+    {
+        let o = f.cmd("ui", args).output().unwrap();
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        let said = v["message"].as_str().unwrap_or_else(|| panic!("{v}"));
+        assert!(o.status.success() && said.contains("could not be written: "), "{said}");
+        assert!(n == 2 || said.starts_with(&format!("Posted #{}.", n + 1)), "{said}");
+    }
+    assert_eq!(len(&f.ok("", &["read", "1"])["entries"]), 2);
+    // The next mark that can write the file catches up, also past what a stopped writer left.
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(f.0.path().join("f.db.lessons.json.new"), "half").unwrap();
+    f.ok("ui", &["lesson", "1"]);
+    assert_eq!(lesson_ids(&file), [2, 1]);
+}
+
+#[test]
+fn only_the_real_store_writes_the_real_lessons_file_and_only_its_user_can_read_it() {
+    let f = Floor::new();
+    let (home, copy) = (f.0.path().join("home"), f.0.path().join("copy"));
+    let go = |db: Option<PathBuf>, safe: &str, args: &[&str]| {
+        let mut c = f.cmd("me", args);
+        c.env("HOME", &home).env("MILLRYTE_SAFE_MODE", safe).env_remove("FLOOR_DB");
+        db.map(|p| c.env("FLOOR_DB", p));
+        c.output().unwrap()
+    };
+    let lesson = |db: Option<PathBuf>, safe: &str, text: &str| {
+        assert!(go(db.clone(), safe, &["join", "--project", "p", "--area", "me"]).status.success());
+        let o = go(db, safe, &["say", text, "--lesson"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    };
+    let real = home.join(".floor/lessons.json");
+    lesson(None, "0", "real");
+    assert_eq!(lessons(&real)[0]["text"], "real");
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&real), 0o600);
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(go(None, "0", &["lesson", "1"]).status.success());
+    assert_eq!(mode(&real), 0o600);
+    let before = std::fs::read(&real).unwrap();
+
+    // A copy in safe mode, whose own files lead to the real one.
+    std::fs::create_dir(&copy).unwrap();
+    std::fs::copy(home.join(".floor/floor.db"), copy.join("floor.db")).unwrap();
+    for n in ["lessons.json", "lessons.json.new"] {
+        std::os::unix::fs::symlink(&real, copy.join(n)).unwrap();
+    }
+    lesson(Some(copy.join("floor.db")), "1", "copy");
+    assert_eq!(lessons(&copy.join("lessons.json"))[0]["text"], "copy");
+    assert!(!go(None, "1", &["lesson", "1"]).status.success());
+    // Another store beside the real one, outside safe mode.
+    lesson(Some(home.join(".floor/trial.db")), "0", "trial");
+    assert!(std::fs::read(&real).unwrap() == before, "the real file was changed");
+}
+
+#[test]
+fn a_store_from_before_lessons_gets_them() {
+    let f = Floor::team();
+    f.ok("ui", &["say", "old"]);
+    let c = rusqlite::Connection::open(f.db()).unwrap();
+    c.execute_batch("DROP TABLE lessons; PRAGMA user_version=4;").unwrap();
+    drop(c);
+    f.ok("ui", &["lesson", "1"]);
+    assert_eq!(lessons(&f.0.path().join("f.db.lessons.json"))[0]["text"], "old");
+}
+
 #[test]
 fn freezing_stops_posts_and_not_reading() {
     let f = Floor::team();
@@ -280,8 +465,8 @@ fn mcp_lists_its_tools_and_every_one_of_them_works() {
         ("floor_topic_start", json!({ "name": "logs", "about": "Reading and searching logs" })),
         ("floor_topics", json!({ "all": true })),
         ("floor_follow", json!({ "topic": "logs" })),
-        ("floor_say", json!({ "body": "hello", "topic": "logs" })),
-        ("floor_reply", json!({ "id": 1, "body": "again" })),
+        ("floor_say", json!({ "body": "hello", "topic": "logs", "lesson": true })),
+        ("floor_reply", json!({ "id": 1, "body": "again", "lesson": true })),
         ("floor_threads", json!({ "topic": "logs" })),
         ("floor_read", json!({ "id": 2 })),
         ("floor_search", json!({ "text": "hello" })),
@@ -290,6 +475,7 @@ fn mcp_lists_its_tools_and_every_one_of_them_works() {
         ("floor_change", json!({ "item": "x", "body": "new", "affects": ["ui"] })),
         ("floor_inbox", json!({})),
         ("floor_useful", json!({ "id": 5, "why": "it helped" })),
+        ("floor_lesson", json!({ "id": 5 })),
         ("floor_ack", json!({ "id": 6, "did": "moved" })),
         ("floor_reply", json!({ "id": 999, "body": "x" })),
     ];
@@ -336,6 +522,11 @@ fn mcp_lists_its_tools_and_every_one_of_them_works() {
     }
     assert_eq!(bad["isError"], true);
     assert!(c.wait().unwrap().success());
+    // The first two are in a topic of the bakery's own.
+    assert_eq!(lesson_ids(&f.0.path().join("f.db.lessons.json")), [5]);
+    for e in f.ok("", &["read", "1"])["entries"].as_array().unwrap() {
+        assert_eq!(e["lesson"], true, "marked through MCP: {e}");
+    }
 }
 
 #[test]

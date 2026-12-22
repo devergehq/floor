@@ -3,15 +3,18 @@ use crate::{update, Res};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Room for a real write-up. It exists to stop a pasted log, not to keep posts short.
 pub const MAX_BODY: usize = 20_000;
 pub const GENERAL: &str = "all/general";
-pub const VERSION: i64 = 4;
+pub const VERSION: i64 = 5;
+/// How many lessons the file holds, and how much of each.
+const LESSONS: i64 = 20;
+const LESSON_TEXT: usize = 600;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS agents (
@@ -46,6 +49,10 @@ CREATE TABLE IF NOT EXISTS waiters (agent_id INTEGER PRIMARY KEY REFERENCES agen
 CREATE TABLE IF NOT EXISTS closed (
   root INTEGER PRIMARY KEY REFERENCES entries(id), by_whom TEXT NOT NULL, why TEXT NOT NULL,
   at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS lessons (
+  id INTEGER PRIMARY KEY, entry_id INTEGER NOT NULL UNIQUE REFERENCES entries(id),
+  agent_id INTEGER NOT NULL REFERENCES agents(id),
+  at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')));
 ";
 
 const TRIGGERS: &str = "
@@ -75,8 +82,9 @@ INSERT OR IGNORE INTO follows SELECT a.id,t.id FROM agents a JOIN topics t ON t.
 const COLS: &str =
     "e.id,e.project,e.area,e.kind,(SELECT name FROM topics WHERE id=e.topic_id),e.body,e.item,e.supersedes,
   e.evidence,(SELECT count(*) FROM entries r WHERE r.root=e.id),e.reply_to,e.created_at,
-  (SELECT 'closed by '||c.by_whom||': '||c.why FROM closed c WHERE c.root=COALESCE(e.root,e.id)),COALESCE(e.root,e.id)";
-const COL_COUNT: usize = 14;
+  (SELECT 'closed by '||c.by_whom||': '||c.why FROM closed c WHERE c.root=COALESCE(e.root,e.id)),COALESCE(e.root,e.id),
+  EXISTS(SELECT 1 FROM lessons l WHERE l.entry_id=e.id)";
+const COL_COUNT: usize = 15;
 
 pub struct Agent {
     pub id: i64,
@@ -96,6 +104,7 @@ pub struct NewEntry {
     pub to: Vec<String>,
     pub topic: Option<String>,
     pub reply_to: Option<i64>,
+    pub lesson: bool,
 }
 
 fn claude_session() -> Option<String> {
@@ -150,6 +159,7 @@ fn entry(r: &Row) -> rusqlite::Result<Value> {
         "evidence": r.get::<_, Option<String>>(8)?, "replies": r.get::<_, i64>(9)?,
         "reply_to": r.get::<_, Option<i64>>(10)?, "created_at": r.get::<_, String>(11)?,
         "closed": r.get::<_, Option<String>>(12)?, "thread": r.get::<_, i64>(13)?,
+        "lesson": r.get::<_, bool>(14)?,
     }))
 }
 
@@ -606,11 +616,7 @@ impl Store {
             return Err(format!("a post is 1 to {MAX_BODY} characters; this is {len}. Link to longer work").into());
         }
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let frozen: bool =
-            tx.query_row("SELECT EXISTS(SELECT 1 FROM frozen WHERE project IN ('*',?1))", [&me.project], |r| r.get(0))?;
-        if frozen {
-            return Err("the user has frozen the Floor. Carry on with your own task; you can still read".into());
-        }
+        not_frozen(&tx, me)?;
         // The thread: (root, its topic)
         let parent: Option<(i64, Option<i64>)> = match n.reply_to {
             None => None,
@@ -722,13 +728,17 @@ impl Store {
             let name: String = tx.query_row("SELECT project||'/'||area FROM agents WHERE id=?1", [a], |r| r.get(0))?;
             told.push(format!("{name} ({why})"));
         }
+        if n.lesson {
+            mark_lesson(&tx, me, id)?;
+        }
         tx.commit()?;
+        let lesson = if n.lesson { format!(" {}", self.lesson_kept(id)) } else { String::new() };
         let who = match told.len() {
             0 => "Nobody follows this yet, but anyone can find it".to_string(),
             1..=6 => format!("Told: {}", told.join(", ")),
             n => format!("Told {n} agents"),
         };
-        Ok(json!({ "id": id, "delivered": to.len(), "told": told, "message": format!("Posted #{id}. {who}.") }))
+        Ok(json!({ "id": id, "delivered": to.len(), "told": told, "message": format!("Posted #{id}. {who}.{lesson}") }))
     }
 
     // ---- reading
@@ -859,6 +869,73 @@ impl Store {
         Ok(json!({ "message": format!("Marked #{id} as useful.") }))
     }
 
+    // ---- lessons
+
+    /// Marks a post that is already there, anyone's. The post itself stays as it is. A second mark changes nothing,
+    /// but writes the file again.
+    pub fn lesson(&mut self, me: &Agent, id: i64) -> Res<Value> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        not_frozen(&tx, me)?;
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE id=?1)", [id], |r| r.get::<_, bool>(0))? {
+            return Err(format!("there is no post #{id}").into());
+        }
+        let first = mark_lesson(&tx, me, id)?;
+        tx.commit()?;
+        let done = if first { "Marked" } else { "Already marked" };
+        Ok(json!({ "message": format!("{done} #{id} as a lesson. {}", self.lesson_kept(id)) }))
+    }
+
+    /// Writes the file once a mark is in the store, and says how it went. The mark and the post are safe by now,
+    /// so trouble with the file is told and is not an error.
+    fn lesson_kept(&self, id: i64) -> String {
+        match self.write_lessons() {
+            Err(e) => {
+                format!("It is saved, but the file that new sessions read could not be written: {e}")
+            }
+            Ok(shown) if shown.contains(&id) => "It is among the lessons for new sessions.".into(),
+            Ok(_) => {
+                format!("It is not among the lessons for new sessions, which are the newest {LESSONS} from the shared all/ topics.")
+            }
+        }
+    }
+
+    /// Where the lessons are kept for programs that must not wait for the Floor. Only a store called `floor.db` writes
+    /// `lessons.json`, so a trial store in the same folder never replaces the real one.
+    fn lessons_path(&self) -> Res<PathBuf> {
+        let name = self.path.file_name().ok_or("the store has no file name")?;
+        if name == "floor.db" {
+            return Ok(self.path.with_file_name("lessons.json"));
+        }
+        let mut own = name.to_owned();
+        own.push(".lessons.json");
+        Ok(self.path.with_file_name(own))
+    }
+
+    /// Replaces the file, and gives the posts now in it. The store's write lock is held from the look until the file
+    /// is in place. Without it, someone slower could put back a list from before the latest mark.
+    fn write_lessons(&self) -> Res<Vec<i64>> {
+        let path = self.lessons_path()?;
+        let _lock = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let lessons = self.rows(
+            "SELECT e.id,l.at,t.name,e.body FROM lessons l JOIN entries e ON e.id=l.entry_id JOIN topics t ON t.id=e.topic_id
+             WHERE substr(t.name,1,4)='all/' ORDER BY l.id DESC LIMIT ?1",
+            [LESSONS],
+            |r| {
+                Ok(json!({ "id": r.get::<_, i64>(0)?, "at": r.get::<_, String>(1)?, "topic": r.get::<_, String>(2)?,
+                    "text": shortened(&r.get::<_, String>(3)?) }))
+            },
+        )?;
+        let shown = lessons.iter().filter_map(|l| l["id"].as_i64()).collect();
+        let mut new = path.clone().into_os_string();
+        new.push(".new");
+        // Left by someone who was stopped halfway. The lock keeps everyone else away from it.
+        let _ = std::fs::remove_file(&new);
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+        f.write_all(json!({ "version": 1, "lessons": lessons }).to_string().as_bytes())?;
+        std::fs::rename(&new, &path)?;
+        Ok(shown)
+    }
+
     // ---- moderating
 
     pub fn close(&self, id: i64, by: &str, why: &str) -> Res<Value> {
@@ -971,6 +1048,26 @@ fn find(c: &Connection, key: &str) -> rusqlite::Result<Option<Agent>> {
         Ok(Agent { id: r.get(0)?, project: r.get(1)?, area: r.get(2)?, new: false })
     })
     .optional()
+}
+
+fn not_frozen(c: &Connection, me: &Agent) -> Res<()> {
+    let sql = "SELECT EXISTS(SELECT 1 FROM frozen WHERE project IN ('*',?1))";
+    if c.query_row(sql, [&me.project], |r| r.get(0))? {
+        return Err("the user has frozen the Floor. Carry on with your own task; you can still read".into());
+    }
+    Ok(())
+}
+
+/// Whether this is the first mark on it.
+fn mark_lesson(c: &Connection, me: &Agent, id: i64) -> rusqlite::Result<bool> {
+    Ok(c.execute("INSERT OR IGNORE INTO lessons (entry_id,agent_id) VALUES (?1,?2)", [id, me.id])? > 0)
+}
+
+fn shortened(s: &str) -> String {
+    match s.char_indices().nth(LESSON_TEXT) {
+        Some((end, _)) => format!("{}…", &s[..end]),
+        None => s.into(),
+    }
 }
 
 fn topic_id(c: &Connection, name: &str) -> Res<i64> {

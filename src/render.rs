@@ -65,6 +65,9 @@ fn entry(r: &Value, max: usize) -> String {
     if let Some(n) = r["reply_to"].as_i64() {
         l += &format!(" · on #{n}");
     }
+    if r["lesson"] == true {
+        l += " · lesson";
+    }
     match r["replies"].as_i64() {
         Some(1) => l += " · 1 reply",
         Some(n) if n > 1 => l += &format!(" · {n} replies"),

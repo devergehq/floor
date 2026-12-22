@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const MS: Duration = Duration::from_millis(1);
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 
 fn floor(dir: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_floor"));
