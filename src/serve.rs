@@ -7,7 +7,8 @@
 use crate::{app, link, store::Refused, store::Store, update, Exit, Res};
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
@@ -106,10 +107,18 @@ pub fn run_from_app() -> Res<()> {
 }
 
 fn accept(l: TcpListener, tx: &Sender<Event>, ending: &Ending) {
+    accept_by(l, tx, ending, TcpListener::accept);
+}
+
+type Accept = fn(&TcpListener) -> std::io::Result<(TcpStream, SocketAddr)>;
+
+fn accept_by(l: TcpListener, tx: &Sender<Event>, ending: &Ending, accept: Accept) {
     let (tx, ending) = (tx.clone(), ending.clone());
     std::thread::spawn(move || loop {
-        let Ok((c, _)) = l.accept() else {
-            // Out of files, or someone who shares the socket changed its mode. Neither may spin.
+        // On a Mac, std's accept may panic instead of giving an error. That is one failed connection, and must not
+        // end the only thread that listens here.
+        let Ok(Ok((c, _))) = std::panic::catch_unwind(AssertUnwindSafe(|| accept(&l))) else {
+            // Or out of files, or someone who shares the socket changed its mode. Neither may spin.
             let _ = l.set_nonblocking(false);
             std::thread::sleep(Duration::from_millis(50));
             continue;
@@ -500,6 +509,37 @@ mod tests {
         let (k, v) = a.header.unwrap();
         assert!(k == "Set-Cookie" && v.contains("; HttpOnly; SameSite=Strict; Path=/"), "{v}");
         format!("\r\nCookie: theme=dark; {}", v.split(';').next().unwrap())
+    }
+
+    #[test]
+    fn a_failed_accept_does_not_end_the_listening() {
+        static SEEN: AtomicUsize = AtomicUsize::new(0);
+        fn fails_first(l: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
+            let got = l.accept();
+            assert!(SEEN.fetch_add(1, SeqCst) > 0, "this test makes the first one fail");
+            got
+        }
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let (tx, rx) = channel();
+        accept_by(l, &tx, &Ending::default(), fails_first);
+        let ask = move || {
+            let mut c = TcpStream::connect(at)?;
+            c.set_read_timeout(Some(Duration::from_secs(5)))?;
+            write!(c, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:4777\r\n\r\n")?;
+            let mut answer = String::new();
+            c.read_to_string(&mut answer).map(|_| answer)
+        };
+        let visits = std::thread::spawn(move || [ask(), ask()]);
+        let (mut s, _d) = site(None);
+        while !visits.is_finished() {
+            if let Ok(e) = rx.recv_timeout(Duration::from_millis(20)) {
+                s.handle(e, &tx);
+            }
+        }
+        let [failed, next] = visits.join().unwrap();
+        assert!(!failed.is_ok_and(|a| a.contains("200 OK")));
+        assert!(next.expect("somebody still listens").starts_with("HTTP/1.1 200 OK"));
     }
 
     #[test]
