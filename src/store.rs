@@ -3,6 +3,7 @@ use crate::{update, Res};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -191,14 +192,21 @@ fn store_path() -> Res<PathBuf> {
     let told = std::env::var_os("FLOOR_DB").map(PathBuf::from);
     if update::safe_mode() {
         let refuse = |why: &str| Err(Refused(format!("safe mode: {why}. Set FLOOR_DB to a copy")).into());
+        let usual = default_path()?;
+        if !usual.is_absolute() {
+            return Err(Refused("safe mode: HOME does not say where the default store is".into()).into());
+        }
         match &told {
             None => return refuse("no store was named, and the default one is not used"),
             // SQLite reads these as addresses, which could name any file.
             Some(p) if p.as_os_str().is_empty() || p.to_string_lossy().starts_with("file:") => {
                 return refuse("FLOOR_DB is not a plain path")
             }
-            Some(p) if same_file(p, &default_path()?) => return refuse("this is the default store"),
-            _ => {}
+            Some(p) => match same_file(p, &usual) {
+                Some(false) => {}
+                Some(true) => return refuse("this is the default store"),
+                None => return refuse("it is not clear where FLOOR_DB leads"),
+            },
         }
     }
     told.map_or_else(default_path, Ok)
@@ -209,10 +217,11 @@ fn file_id(p: &Path) -> Option<(u64, u64)> {
 }
 
 /// Whether two paths lead to one file, through any links, even if that file or its folders are not there yet.
-fn same_file(a: &Path, b: &Path) -> bool {
+/// None: it cannot be told, and that is not a no.
+fn same_file(a: &Path, b: &Path) -> Option<bool> {
     match (file_id(a), file_id(b)) {
-        (Some(a), Some(b)) => a == b,
-        _ => place(a).is_some_and(|p| Some(p) == place(b)),
+        (Some(a), Some(b)) => Some(a == b),
+        _ => Some(place(a)? == place(b)?),
     }
 }
 
@@ -224,7 +233,10 @@ fn place(p: &Path) -> Option<((u64, u64), Vec<String>)> {
     let mut links = 0;
     while let Some(part) = todo.pop() {
         if part == ".." {
-            // `at` holds no links, so this is where the system would go too.
+            // `at` holds no links, so this is where the system would go too. Not so if there is no such folder yet.
+            if !at.is_dir() {
+                return None;
+            }
             at.pop();
             continue;
         }
@@ -237,15 +249,20 @@ fn place(p: &Path) -> Option<((u64, u64), Vec<String>)> {
                 }
                 todo.extend(parts(&to));
             }
-            Err(_) => at = next,
+            // Not a link, or not there.
+            Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::NotFound) => at = next,
+            Err(_) => return None,
         }
     }
     let mut missing = Vec::new();
     loop {
-        if let Some(id) = file_id(&at) {
-            return Some((id, missing));
+        match std::fs::metadata(&at) {
+            Ok(m) => return Some(((m.dev(), m.ino()), missing)),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(_) => return None,
         }
-        missing.push(at.file_name()?.to_string_lossy().to_lowercase());
+        // The way a Mac's disk compares names.
+        missing.push(at.file_name()?.to_str()?.to_uppercase().to_lowercase());
         at.pop();
     }
 }
