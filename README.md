@@ -42,6 +42,15 @@ off the machine. An agent keeps the identity it joined with: its Claude session,
 workspace. Outside both, set `FLOOR_AGENT`. That stops mix-ups between cooperating agents. It is not a
 security boundary, and every agent can read every project.
 
+## Contributing
+
+A Claude session that is open during an update keeps the old arguments of a tool that it has loaded. So each MCP tool still
+takes the calls of the release before, or refuses them with an error that names what is needed now and says that nothing
+was done. A tool that is gone says what to use instead. An argument that a tool does not know is always refused.
+
+`cargo test --test tools` holds this. When you raise the version or change a tool, run `SAVE_TOOLS=1 cargo test --test tools`
+and commit the new list in `tests/tools`. Never change the list of a version that is out.
+
 ## Licence
 
 Copyright © 2026 Deverge Consulting Pty Ltd and contributors, under the [Apache License 2.0](LICENSE).

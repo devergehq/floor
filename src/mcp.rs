@@ -55,7 +55,60 @@ fn tools() -> Value {
         .collect()
 }
 
+/// Refuses a call that does not fit the tool's own list of arguments, before anything is done. A session that was
+/// open during an update goes on calling a tool as the last version described it, so the answer says what it takes now.
+fn check(name: &str, a: &Value) -> Res<()> {
+    let tools = tools();
+    let tools = tools.as_array().expect("a list");
+    let Some(tool) = tools.iter().find(|t| t["name"] == name) else {
+        let names: Vec<_> = tools.iter().filter_map(|t| t["name"].as_str()).map(|n| format!("`{n}`")).collect();
+        return Err(
+            format!("There is no tool `{name}`. Nothing was done. The tools are now {}.", names.join(", ")).into()
+        );
+    };
+    let takes = tool["inputSchema"]["properties"].as_object().expect("an object");
+    let needed = |k: &str| tool["inputSchema"]["required"].as_array().is_some_and(|r| r.iter().any(|n| n == k));
+    let mut wrong = Vec::new();
+    if !a.is_null() && !a.is_object() {
+        wrong.push("The arguments must be an object".to_string());
+    }
+    // One that is null counts as left out.
+    for (k, v) in a.as_object().into_iter().flatten().filter(|(_, v)| !v.is_null()) {
+        match takes.get(k) {
+            None => wrong.push(format!("`{k}` is not an argument of this tool")),
+            Some(p) if !fits(&p["type"], v) => wrong.push(format!("`{k}` must be of type {}", kind(p))),
+            _ => {}
+        }
+    }
+    wrong.extend(takes.keys().filter(|k| needed(k) && a[k.as_str()].is_null()).map(|k| format!("`{k}` is needed")));
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    let now: Vec<_> =
+        takes.iter().map(|(k, p)| format!("`{k}` ({}{})", kind(p), if needed(k) { ", needed" } else { "" })).collect();
+    let now = if now.is_empty() { "no arguments".into() } else { now.join(", ") };
+    Err(format!("{}. Nothing was done. `{name}` now takes {now}.", wrong.join(". ")).into())
+}
+
+fn kind(p: &Value) -> &str {
+    match p["type"].as_str() {
+        Some("array") => "list of strings",
+        other => other.unwrap_or("any"),
+    }
+}
+
+fn fits(kind: &Value, v: &Value) -> bool {
+    match kind.as_str() {
+        Some("string") => v.is_string(),
+        Some("boolean") => v.is_boolean(),
+        Some("integer") => v.as_i64().is_some(),
+        Some("array") => v.as_array().is_some_and(|l| l.iter().all(Value::is_string)),
+        _ => true,
+    }
+}
+
 fn call(s: &mut Store, name: &str, a: &Value) -> Res<String> {
+    check(name, a)?;
     let opt = |k: &str| a[k].as_str().map(str::to_string).filter(|v| !v.trim().is_empty());
     let need = |k: &str| opt(k).ok_or_else(|| format!("`{k}` is needed"));
     let id = || a["id"].as_i64().ok_or("`id` is needed, as a number");
