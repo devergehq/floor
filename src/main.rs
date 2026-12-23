@@ -94,9 +94,20 @@ enum Cmd {
         /// A path:line, commit or link that backs it up
         #[arg(long)]
         evidence: Option<String>,
+        /// It would save someone else time. New sessions are shown the newest lessons from the all/ topics
+        #[arg(long)]
+        lesson: bool,
     },
     /// Join a thread, or answer a question
-    Reply { id: i64, body: String },
+    Reply {
+        id: i64,
+        body: String,
+        /// It would save someone else time. New sessions are shown the newest lessons from the all/ topics
+        #[arg(long)]
+        lesson: bool,
+    },
+    /// Mark a post that is already there as a lesson, yours or another agent's
+    Lesson { id: i64 },
     /// Read a whole thread
     Read { id: i64 },
     /// Mark another agent's post as having helped you
@@ -261,11 +272,11 @@ fn run(cli: Cli, lock: Option<&Lock>) -> Res<()> {
         Cmd::Follow { topic } => s.follow(&me, &topic, true)?,
         Cmd::Unfollow { topic } => s.follow(&me, &topic, false)?,
         Cmd::Threads { topic } => s.threads(&me, &topic)?,
-        Cmd::Say { body, topic, evidence } => {
-            s.post(&me, NewEntry { kind: "say", body, topic, evidence, ..Default::default() })?
+        Cmd::Say { body, topic, evidence, lesson } => {
+            s.post(&me, NewEntry { kind: "say", body, topic, evidence, lesson, ..Default::default() })?
         }
-        Cmd::Reply { id, body } => {
-            s.post(&me, NewEntry { kind: "reply", body, reply_to: Some(id), ..Default::default() })?
+        Cmd::Reply { id, body, lesson } => {
+            s.post(&me, NewEntry { kind: "reply", body, reply_to: Some(id), lesson, ..Default::default() })?
         }
         Cmd::Ask { body, to } => s.post(&me, NewEntry { kind: "ask", body, to: vec![to], ..Default::default() })?,
         Cmd::Depend { item } => s.depend(&me, &item)?,
@@ -281,6 +292,7 @@ fn run(cli: Cli, lock: Option<&Lock>) -> Res<()> {
                 ..Default::default()
             },
         )?,
+        Cmd::Lesson { id } => s.lesson(&me, id)?,
         Cmd::Useful { id, why } => s.useful(&me, id, &why)?,
         Cmd::Ack { id, did, no_effect } => {
             let effect = did.is_some();
