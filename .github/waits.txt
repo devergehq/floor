@@ -1,0 +1,25 @@
+# A change to one of these files waits for the maintainer's yes, however small it is. Other fixes go out once they are reviewed.
+# Approved by the maintainer on 24 December 2026. A change to this list waits, too.
+#
+# A line is one file, or a folder if it ends with a slash. "*/" in front means: in any folder. "!" in front takes it out again: the last
+# line that fits decides. New files count, too. In a Cargo.toml and a Cargo.lock the program's own version number does not count.
+# Millryte's scripts/waits.pl reads this: here for a pull request, and there when Millryte takes a new version of this program.
+
+# 1. Signing in, and what the page may change
+src/serve.rs
+src/page.html
+
+# 2. What is stored. It keeps a trial copy away from the real store, and writes the lessons that other sessions see when they start
+src/store.rs
+
+# 3. The sign-in link, and being run by Millryte
+src/link.rs
+src/app.rs
+src/update.rs
+
+# 4. Building, libraries, and this list, which is in .github/
+*/Cargo.toml
+Cargo.lock
+*/build.rs
+*/.cargo/
+.github/
