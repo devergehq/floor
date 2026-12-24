@@ -1,0 +1,45 @@
+# Says when a pull request changes a file on .github/waits.txt. It only says so: it cannot stop a merge, and a pull request that
+# changes this file gets past it.
+name: waits for the maintainer
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: waits-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  waits:
+    name: waits for the maintainer
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      # Only to compare: nothing from the pull request is run.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          # The merge, and before it the branch that it goes into.
+          fetch-depth: 2
+      - env:
+          # A commit on Millryte's main, always in full. Its scripts/waits.pl reads the list.
+          MILLRYTE: 784cbc44c54b1cc5bbba4f7deb0c915cb5a6680c
+        run: |
+          CHECK="$RUNNER_TEMP/waits.pl" SAID="$RUNNER_TEMP/waits.txt"
+          if ! curl -fsSL --retry 3 --max-time 30 -o "$CHECK" "https://raw.githubusercontent.com/devergehq/millryte/$MILLRYTE/scripts/waits.pl"; then
+            echo "::error title=Not checked::Millryte's scripts/waits.pl could not be fetched. Nobody knows whether this waits for the maintainer."
+            exit 1
+          fi
+          CODE=0; perl "$CHECK" HEAD^1 HEAD > "$SAID" || CODE=$?
+          if [[ $CODE == 10 ]]; then
+            echo "::warning title=This waits for the maintainer's yes::$(tail -n +2 "$SAID" | paste -sd, -)"
+          elif [[ $CODE != 0 ]]; then
+            echo "::error title=Not checked::The check stopped with code $CODE. Nobody knows whether this waits for the maintainer."
+          fi
+          cat "$SAID"; { echo '```'; cat "$SAID"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          [[ $CODE == 0 || $CODE == 10 ]]
