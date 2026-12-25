@@ -313,6 +313,13 @@ fn no_answer_to_a_tool_names_a_shell_command() {
     look(&s, "floor_brief", json!({}), "(floor_read 4");
     look(&s, "floor_inbox", json!({}), "call `floor_inbox` again");
 
+    // Someone the Floor cannot name.
+    let mut c = s.cmd("mcp").env_remove("FLOOR_AGENT").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let m = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "floor_brief" } });
+    writeln!(c.stdin.take().unwrap(), "{m}").unwrap();
+    let text = String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap();
+    assert!(text.contains("can't tell who you are") && for_a_shell(&text).is_empty(), "{text}");
+
     // Someone who has not joined, and a workspace that is joined by itself.
     let s = Seed(tempfile::tempdir().unwrap());
     look(&s, "floor_brief", json!({}), "call `floor_join`");

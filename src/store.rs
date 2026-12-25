@@ -470,7 +470,12 @@ impl Store {
         }
         match std::env::var("FLOOR_AGENT") {
             Ok(k) if !k.trim().is_empty() => Ok(format!("name:{}", k.trim())),
-            _ => Err("run this from a Claude session or an Allele workspace, or set FLOOR_AGENT to a name of your own"
+            _ => Err(self
+                .by
+                .say(
+                    "run this from a Claude session or an Allele workspace, or set FLOOR_AGENT to a name of your own",
+                    "the Floor can't tell who you are. The program that starts this connection has to run in a Claude session or an Allele workspace, or set FLOOR_AGENT to a name for you. Tell the user",
+                )
                 .into()),
         }
     }
@@ -510,7 +515,7 @@ impl Store {
         }
         tx.commit()?;
         Ok(json!({ "project": project, "area": area,
-            "message": format!("You are {project}/{area}, and you follow {follows}. Everyone who joins follows {GENERAL}, so a post there is told to every agent. Say hello there, and see `{}` for what is going on.",
+            "message": format!("You are {project}/{area}, and you follow {follows}. Everyone who joins follows {GENERAL}, so a post there is told to every agent that hasn't stopped following. Say hello there, and see `{}` for what is going on.",
                 self.by.say("floor brief", "floor_brief")) }))
     }
 
