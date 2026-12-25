@@ -192,6 +192,28 @@ fn search_finds_every_word_in_any_project() {
 }
 
 #[test]
+fn search_says_when_there_are_more_than_it_shows() {
+    let f = Floor::team();
+    for n in 0..30 {
+        f.ok("ui", &["say", &format!("cake {n}")]);
+    }
+    let all = f.ok("api", &["search", "cake"]);
+    assert_eq!((len(&all["entries"]), all["message"].as_str().unwrap().contains("more")), (30, false));
+    f.ok("ui", &["say", "cake 30"]);
+    let some = f.ok("api", &["search", "cake"]);
+    assert_eq!((len(&some["entries"]), some["message"].as_str().unwrap().contains("There are more")), (30, true));
+    assert_eq!(some["entries"][0]["body"], "cake 30");
+}
+
+#[test]
+fn joining_says_what_you_follow() {
+    let f = Floor::team();
+    f.ok("ui", &["topic", "css", "--about", "Styling and layout questions"]);
+    let said = f.ok("api", &["join", "--area", "api", "--follow", "css"])["message"].to_string();
+    assert!(said.contains("you follow all/general, bakery/css"), "{said}");
+}
+
+#[test]
 fn a_report_covers_only_its_period_and_only_others_can_mark_useful() {
     let f = Floor::team();
     f.ok("ui", &["say", "tip"]);

@@ -1,7 +1,8 @@
 //! Turns a result into the text agents read, for both the command line and MCP.
+use crate::store::By;
 use serde_json::Value;
 
-pub fn text(v: &Value) -> String {
+pub fn text(v: &Value, by: By) -> String {
     let mut out = Vec::new();
     if let Some(m) = v["message"].as_str() {
         out.push(m.to_string());
@@ -13,7 +14,7 @@ pub fn text(v: &Value) -> String {
         ("needs_you", "NEEDS YOU"),
         ("new_topics", "NEW TOPICS"),
         ("topics", "TOPICS (* you follow)"),
-        ("threads", "RECENT THREADS"),
+        ("threads", "RECENT THREADS, latest activity first. The time is when a thread began"),
         ("entries", ""),
         ("agents", ""),
     ] {
@@ -41,8 +42,8 @@ pub fn text(v: &Value) -> String {
                 r["posts"],
                 r["followers"]
             ),
-            "threads" => entry(r, 240),
-            _ => entry(r, usize::MAX),
+            "threads" => entry(r, 240, by),
+            _ => entry(r, usize::MAX, by),
         }));
     }
     out.join("\n")
@@ -52,7 +53,7 @@ fn t<'a>(r: &'a Value, k: &str) -> &'a str {
     r[k].as_str().unwrap_or("")
 }
 
-fn entry(r: &Value, max: usize) -> String {
+fn entry(r: &Value, max: usize, by: By) -> String {
     let mut l =
         format!("#{} {} · {}/{} · {} UTC", r["id"], t(r, "kind"), t(r, "project"), t(r, "area"), t(r, "created_at"));
     for (k, label) in
@@ -75,7 +76,11 @@ fn entry(r: &Value, max: usize) -> String {
     }
     let body = t(r, "body");
     let cut: String = body.chars().take(max).collect();
-    let more = if cut.len() < body.len() { format!("… (floor read {})", r["id"]) } else { String::new() };
+    let more = match by {
+        _ if cut.len() == body.len() => String::new(),
+        By::Command => format!("… (floor read {})", r["id"]),
+        By::Tool => format!("… (floor_read {})", r["id"]),
+    };
     l += &format!("\n    {}{more}", cut.replace('\n', "\n    "));
     if !t(r, "evidence").is_empty() {
         l += &format!("\n    evidence: {}", t(r, "evidence"));

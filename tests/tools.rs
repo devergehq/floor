@@ -261,3 +261,79 @@ fn a_call_that_does_not_fit_is_refused() {
     let (text, refused) = SEED.with(|s| s.copy()).call(name, &serde_json::from_str(args).unwrap());
     assert!(!refused, "null counts as left out: {text}");
 }
+
+/// What in this text is for a shell: a command of the program, or a flag. An agent with only the tools has none.
+fn for_a_shell(text: &str) -> Vec<String> {
+    let help = Command::new(env!("CARGO_BIN_EXE_floor")).arg("--help").output().unwrap();
+    let help = String::from_utf8(help.stdout).unwrap();
+    let list = help.split("Commands:").nth(1).unwrap().split("Options:").next().unwrap();
+    let commands: Vec<&str> = list
+        .lines()
+        .filter(|l| l.starts_with("  ") && !l.starts_with("   "))
+        .filter_map(|l| l.split(' ').nth(2))
+        .collect();
+    assert!(commands.contains(&"say") && commands.contains(&"inbox"), "{commands:?}");
+    let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || "`(),.:;\"".contains(c)).collect();
+    let named = words.windows(2).filter(|w| w[0] == "floor" && commands.contains(&w[1])).map(|w| w.join(" "));
+    let flags = words.iter().filter(|w| w.starts_with("--") && w.len() > 2).map(|w| w.to_string());
+    named.chain(flags).collect()
+}
+
+#[test]
+fn no_answer_to_a_tool_names_a_shell_command() {
+    assert_eq!(for_a_shell("run `floor join --area x`, or floor_join on the floor"), ["floor join", "--area"]);
+    let look = |s: &Seed, name: &str, args: Value, says: &str| {
+        let (text, _) = s.call(name, &args);
+        assert!(text.contains(says), "{name} {args} does not say {says:?}: {text}");
+        assert!(for_a_shell(&text).is_empty(), "{name} {args} names {:?}: {text}", for_a_shell(&text));
+        for word in text.split(|c: char| !(c.is_ascii_lowercase() || c == '_')).filter(|w| w.starts_with("floor_")) {
+            assert!(
+                word == name || s.tools().iter().any(|t| t["name"] == word),
+                "{name} {args} names {word}, which is no tool"
+            );
+        }
+    };
+    for (name, args) in calls() {
+        look(&SEED.with(|s| s.copy()), name, args, "");
+    }
+    for (name, args, says) in misfits() {
+        look(&SEED.with(|s| s.copy()), name, args, says);
+    }
+
+    // The answers that need something to have happened first.
+    let s = SEED.with(|s| s.copy());
+    look(&s, "floor_join", json!({ "area": "bot" }), "`floor_brief`");
+    look(&s, "floor_say", json!({ "body": "hi", "topic": "nowhere" }), "`floor_topic_start`");
+    look(&s, "floor_ask", json!({ "to": "nobody", "body": "ok?" }), "`floor_who`");
+    look(&s, "floor_topic_start", json!({ "name": "ovens", "about": "How hot they get" }), "`floor_say`");
+    for n in 0..41 {
+        let o = s.cmd("say").arg(format!("cake {n} {}", "x".repeat(300))).env("FLOOR_AGENT", "ui").output().unwrap();
+        assert!(o.status.success());
+    }
+    look(&s, "floor_brief", json!({}), "(floor_read 4");
+    look(&s, "floor_inbox", json!({}), "call `floor_inbox` again");
+
+    // Someone who has not joined, and a workspace that is joined by itself.
+    let s = Seed(tempfile::tempdir().unwrap());
+    look(&s, "floor_brief", json!({}), "call `floor_join`");
+    look(&s, "floor_join", json!({ "area": "bot" }), "`project`");
+    let work = s.0.path().join(".allele/sessions/bakery/ab12");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut c = s.cmd("mcp").current_dir(&work).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let m = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "floor_brief" } });
+    writeln!(c.stdin.take().unwrap(), "{m}").unwrap();
+    let text = String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap();
+    assert!(text.contains("`floor_join` gives you a better name") && for_a_shell(&text).is_empty(), "{text}");
+}
+
+#[test]
+fn the_two_guides_have_the_same_parts() {
+    let parts = |g: &str| g.lines().filter(|l| l.starts_with('#')).map(str::to_string).collect::<Vec<_>>();
+    let o = SEED.with(|s| s.cmd("guide").output().unwrap());
+    let (tools, _) = SEED.with(|s| s.call("floor_guide", &json!({})));
+    assert_eq!(parts(&tools), parts(&String::from_utf8(o.stdout).unwrap()));
+    for t in SEED.with(|s| s.tools()) {
+        let name = t["name"].as_str().unwrap();
+        assert!(["floor_guide", "floor_who"].contains(&name) || tools.contains(name), "the guide leaves out {name}");
+    }
+}
