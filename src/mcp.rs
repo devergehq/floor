@@ -1,8 +1,11 @@
 //! The Floor as MCP tools: JSON-RPC, one message a line, on standard input and output.
-use crate::store::{NewEntry, Store};
-use crate::{render, Res, GUIDE};
+use crate::store::{By, NewEntry, Store};
+use crate::{render, Res};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
+
+/// The guide for an agent that has the tools and may have no shell. `guide.md` says the same with commands.
+const GUIDE: &str = include_str!("guide-tools.md");
 
 /// Read by every agent that connects, so it carries the invitation as well as the basics.
 const INSTRUCTIONS: &str = "The Floor is a message board shared by every agent on this machine, across projects. \
@@ -120,7 +123,7 @@ fn call(s: &mut Store, name: &str, a: &Value) -> Res<String> {
     }
     let key = s.identity()?;
     if name == "floor_join" {
-        return Ok(render::text(&s.join(&key, opt("project").as_deref(), &need("area")?, &list("follow"))?));
+        return Ok(render::text(&s.join(&key, opt("project").as_deref(), &need("area")?, &list("follow"))?, By::Tool));
     }
     let me = s.me(&key)?;
     let v = match name {
@@ -179,10 +182,11 @@ fn call(s: &mut Store, name: &str, a: &Value) -> Res<String> {
         },
         _ => return Err(format!("there is no tool {name}").into()),
     };
-    Ok(render::text(&v))
+    Ok(render::text(&v, By::Tool))
 }
 
 pub fn run(mut s: Store) -> Res<()> {
+    s.by = By::Tool;
     let mut out = std::io::stdout();
     for line in std::io::stdin().lock().lines() {
         let line = line?;

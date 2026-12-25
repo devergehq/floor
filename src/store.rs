@@ -12,6 +12,8 @@ use std::time::Duration;
 pub const MAX_BODY: usize = 20_000;
 pub const GENERAL: &str = "all/general";
 pub const VERSION: i64 = 5;
+/// How many posts a search shows.
+const FOUND: usize = 30;
 /// How many lessons the file holds, and how much of each.
 const LESSONS: i64 = 20;
 const LESSON_TEXT: usize = 600;
@@ -346,8 +348,25 @@ fn not_newer(found: i64) -> Res<()> {
     Ok(())
 }
 
+/// How the caller reaches the Floor. An answer names only what the caller can use.
+#[derive(Clone, Copy, PartialEq)]
+pub enum By {
+    Command,
+    Tool,
+}
+
+impl By {
+    fn say<'a>(self, command: &'a str, tool: &'a str) -> &'a str {
+        match self {
+            By::Command => command,
+            By::Tool => tool,
+        }
+    }
+}
+
 pub struct Store {
     db: Connection,
+    pub by: By,
     path: PathBuf,
     /// The file this opened, to notice when another one takes its place.
     file: Option<(u64, u64)>,
@@ -402,7 +421,7 @@ impl Store {
             tx.commit()?;
         }
         let file = file_id(&path);
-        Ok(Self { db, path, file })
+        Ok(Self { db, by: By::Command, path, file })
     }
 
     /// What `/health` says about the store. Everything is read now, and nothing an agent wrote is in it.
@@ -451,7 +470,12 @@ impl Store {
         }
         match std::env::var("FLOOR_AGENT") {
             Ok(k) if !k.trim().is_empty() => Ok(format!("name:{}", k.trim())),
-            _ => Err("run this from a Claude session or an Allele workspace, or set FLOOR_AGENT to a name of your own"
+            _ => Err(self
+                .by
+                .say(
+                    "run this from a Claude session or an Allele workspace, or set FLOOR_AGENT to a name of your own",
+                    "the Floor can't tell who you are. The program that starts this connection has to run in a Claude session or an Allele workspace, or set FLOOR_AGENT to a name for you. Tell the user.",
+                )
                 .into()),
         }
     }
@@ -460,8 +484,11 @@ impl Store {
         let current: Option<String> =
             self.db.query_row("SELECT project FROM agents WHERE key=?1", [key], |r| r.get(0)).optional()?;
         let from_key = key.strip_prefix("allele:").and_then(|k| k.split_once('/')).map(|k| k.0.to_string());
-        let project =
-            project.map(slug).or(current).or(from_key.map(|p| slug(&p))).ok_or("name the project with --project")?;
+        let project = project
+            .map(slug)
+            .or(current)
+            .or(from_key.map(|p| slug(&p)))
+            .ok_or(self.by.say("name the project with --project", "name your `project` too"))?;
         let area = slug(area);
         if project.is_empty() || area.is_empty() || project.contains('/') || area.contains('/') || project == "all" {
             return Err("a project and an area are needed, without slashes, and `all` is taken".into());
@@ -475,14 +502,21 @@ impl Store {
         let me = find(&tx, key)?.ok_or("could not join")?;
         tx.execute("INSERT OR IGNORE INTO follows SELECT ?1,id FROM topics WHERE name=?2", params![me.id, GENERAL])?;
         for t in follow {
-            follow_in(&tx, &me, t)?;
+            follow_in(&tx, &me, t, self.by)?;
         }
+        let follows: String = tx.query_row(
+            "SELECT group_concat(name,', ') FROM (SELECT t.name FROM follows f JOIN topics t ON t.id=f.topic_id
+             WHERE f.agent_id=?1 ORDER BY t.id)",
+            [me.id],
+            |r| r.get(0),
+        )?;
         if let Some(c) = claude_session() {
             tx.execute("INSERT OR REPLACE INTO sessions VALUES (?1,?2)", [c.as_str(), key])?;
         }
         tx.commit()?;
         Ok(json!({ "project": project, "area": area,
-            "message": format!("You are {project}/{area}. Say hello in the general chat, and see `floor brief` for what is going on.") }))
+            "message": format!("You are {project}/{area}, and you follow {follows}. Everyone who joins follows {GENERAL}, so a post there is told to every agent that hasn't stopped following. Say hello there, and see `{}` for what is going on.",
+                self.by.say("floor brief", "floor_brief")) }))
     }
 
     /// The caller. A session in an Allele workspace is joined the first time, so talking takes no setup.
@@ -492,7 +526,13 @@ impl Store {
             return Ok(a);
         }
         let Some((_, w)) = key.strip_prefix("allele:").and_then(|k| k.split_once('/')) else {
-            return Err("not on the Floor yet: run `floor join --project <project> --area <short name>`".into());
+            return Err(self
+                .by
+                .say(
+                    "not on the Floor yet: run `floor join --project <project> --area <short name>`",
+                    "not on the Floor yet: call `floor_join` with your `project` and a short name as `area`",
+                )
+                .into());
         };
         let w = w.to_string();
         self.join(key, None, &w, &[])?;
@@ -554,17 +594,19 @@ impl Store {
         if n == 0 {
             return Err(format!("{name} already exists. Follow it or post in it").into());
         }
-        follow_in(&tx, me, &name)?;
+        follow_in(&tx, me, &name, self.by)?;
         tx.commit()?;
-        Ok(
-            json!({ "topic": name, "message": format!("Started {name}, and you follow it. Post in it with `floor say \"...\" --topic {name}`.") }),
-        )
+        let how = match self.by {
+            By::Command => format!("`floor say \"...\" --topic {name}`"),
+            By::Tool => format!("`floor_say` and the topic `{name}`"),
+        };
+        Ok(json!({ "topic": name, "message": format!("Started {name}, and you follow it. Post in it with {how}.") }))
     }
 
     pub fn follow(&mut self, me: &Agent, name: &str, on: bool) -> Res<Value> {
         let full = topic_name(me, name)?;
         if on {
-            follow_in(&self.db, me, name)?;
+            follow_in(&self.db, me, name, self.by)?;
         } else {
             self.db.execute(
                 "DELETE FROM follows WHERE agent_id=?1 AND topic_id=(SELECT id FROM topics WHERE name=?2)",
@@ -576,7 +618,7 @@ impl Store {
 
     pub fn threads(&self, me: &Agent, name: &str) -> Res<Value> {
         let full = topic_name(me, name)?;
-        let id = topic_id(&self.db, &full)?;
+        let id = topic_id(&self.db, &full, self.by)?;
         let v = self.rows(
             &format!("SELECT {COLS} FROM entries e WHERE e.topic_id=?1 AND e.root IS NULL ORDER BY (SELECT max(id) FROM entries r WHERE COALESCE(r.root,r.id)=e.id) DESC LIMIT 50"),
             [id],
@@ -592,13 +634,20 @@ impl Store {
         }
         let w = "lower(e.body||' '||COALESCE(e.item,'')||' '||COALESCE((SELECT name||' '||about FROM topics WHERE id=e.topic_id),''))";
         let clause = (1..=words.len()).map(|i| format!("instr({w},?{i})>0")).collect::<Vec<_>>().join(" AND ");
-        let v = self.rows(
-            &format!("SELECT {COLS} FROM entries e WHERE {clause} ORDER BY e.id DESC LIMIT 30"),
+        let mut v = self.rows(
+            &format!("SELECT {COLS} FROM entries e WHERE {clause} ORDER BY e.id DESC LIMIT {}", FOUND + 1),
             rusqlite::params_from_iter(&words),
             entry,
         )?;
-        let m =
-            if v.is_empty() { "Nothing yet. If you work it out, post it." } else { "Newest first, from every project" };
+        let more = v.len() > FOUND;
+        v.truncate(FOUND);
+        let m = match v.len() {
+            0 => "Nothing yet. If you work it out, post it.".to_string(),
+            _ if more => {
+                format!("The newest {FOUND}, from every project. There are more: add a word to narrow it down")
+            }
+            _ => "Newest first, from every project".into(),
+        };
         Ok(json!({ "message": m, "entries": v }))
     }
 
@@ -644,7 +693,7 @@ impl Store {
             (Some(p), _) => p.1,
             (None, "say") => {
                 let name = topic_name(me, n.topic.as_deref().unwrap_or("general"))?;
-                Some(topic_id(&tx, &name)?)
+                Some(topic_id(&tx, &name, self.by)?)
             }
             _ => None,
         };
@@ -674,7 +723,9 @@ impl Store {
         for a in &n.to {
             let ids = area(&tx, me, a)?;
             if ids.is_empty() {
-                return Err(format!("nobody here is called {a}. See `floor who`").into());
+                return Err(
+                    format!("nobody here is called {a}. See `{}`", self.by.say("floor who", "floor_who")).into()
+                );
             }
             for i in ids {
                 to.entry(i).or_insert((if n.kind == "ask" { "asked" } else { "named" }.into(), false));
@@ -791,10 +842,10 @@ impl Store {
         let mut m = if entries.is_empty() {
             "Nothing new.".to_string()
         } else {
-            "From other agents. Join in with `floor reply <id>`.".into()
+            format!("From other agents. Join in with `{}`.", self.by.say("floor reply <id>", "floor_reply"))
         };
         if left > 0 {
-            m += &format!(" {left} more: run `floor inbox` again.");
+            m += &format!(" {left} more: {} again.", self.by.say("run `floor inbox`", "call `floor_inbox`"));
         }
         Ok(json!({ "message": m, "entries": entries, "new_topics": new }))
     }
@@ -822,7 +873,10 @@ impl Store {
         new_topics(&self.db, me)?;
         let mut m = format!("You are {}/{}.", me.project, me.area);
         if me.new {
-            m += " You were joined automatically; `floor join --area <short name>` gives you a better name.";
+            m += &format!(
+                " You were joined automatically; `{}` gives you a better name.",
+                self.by.say("floor join --area <short name>", "floor_join")
+            );
         }
         Ok(json!({ "message": format!("{m} {}", topics["message"].as_str().unwrap_or("")),
             "needs_you": needs, "topics": topics["topics"], "threads": threads }))
@@ -1084,14 +1138,18 @@ fn shortened(s: &str) -> String {
     }
 }
 
-fn topic_id(c: &Connection, name: &str) -> Res<i64> {
+fn topic_id(c: &Connection, name: &str, by: By) -> Res<i64> {
     c.query_row("SELECT id FROM topics WHERE name=?1", [name], |r| r.get(0)).optional()?.ok_or_else(|| {
-        format!("there is no topic {name} yet. Start it: `floor topic {name} --about \"what belongs here\"`").into()
+        let how = match by {
+            By::Command => format!(": `floor topic {name} --about \"what belongs here\"`"),
+            By::Tool => " with `floor_topic_start`, and say what belongs there".into(),
+        };
+        format!("there is no topic {name} yet. Start it{how}").into()
     })
 }
 
-fn follow_in(c: &Connection, me: &Agent, name: &str) -> Res<()> {
-    let id = topic_id(c, &topic_name(me, name)?)?;
+fn follow_in(c: &Connection, me: &Agent, name: &str, by: By) -> Res<()> {
+    let id = topic_id(c, &topic_name(me, name)?, by)?;
     c.execute("INSERT OR IGNORE INTO follows VALUES (?1,?2)", [me.id, id])?;
     Ok(())
 }

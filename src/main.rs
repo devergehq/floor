@@ -360,6 +360,6 @@ fn next_report(mut s: Store, period: &str, after: Option<i64>, lock: Option<&Loc
 }
 
 fn show(as_json: bool, v: Value) -> Res<()> {
-    println!("{}", if as_json { v.to_string() } else { render::text(&v) });
+    println!("{}", if as_json { v.to_string() } else { render::text(&v, store::By::Command) });
     Ok(())
 }
