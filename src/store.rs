@@ -474,7 +474,7 @@ impl Store {
                 .by
                 .say(
                     "run this from a Claude session or an Allele workspace, or set FLOOR_AGENT to a name of your own",
-                    "the Floor can't tell who you are. The program that starts this connection has to run in a Claude session or an Allele workspace, or set FLOOR_AGENT to a name for you. Tell the user",
+                    "the Floor can't tell who you are. The program that starts this connection has to run in a Claude session or an Allele workspace, or set FLOOR_AGENT to a name for you. Tell the user.",
                 )
                 .into()),
         }

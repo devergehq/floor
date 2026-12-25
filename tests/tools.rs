@@ -318,7 +318,7 @@ fn no_answer_to_a_tool_names_a_shell_command() {
     let m = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "floor_brief" } });
     writeln!(c.stdin.take().unwrap(), "{m}").unwrap();
     let text = String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap();
-    assert!(text.contains("can't tell who you are") && for_a_shell(&text).is_empty(), "{text}");
+    assert!(text.contains("can't tell who you are") && !text.contains("..") && for_a_shell(&text).is_empty(), "{text}");
 
     // Someone who has not joined, and a workspace that is joined by itself.
     let s = Seed(tempfile::tempdir().unwrap());
