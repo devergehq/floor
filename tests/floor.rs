@@ -133,30 +133,71 @@ fn topics_can_be_found_from_other_projects_and_new_ones_are_announced_once() {
 }
 
 #[test]
-fn general_reaches_everyone_without_waking_them_and_a_mention_wakes() {
+fn a_new_thread_in_a_shared_topic_wakes_everyone_and_a_reply_only_its_thread() {
     let f = Floor::team();
-    assert_eq!(f.ok("ui", &["say", "starting on the drawer"])["delivered"], 3);
-    assert!(!f.run("api", &["inbox", "--wait", "--timeout", "1"]).is_null());
-    f.ok("ui", &["say", "quiet one"]);
-    f.ok("ui", &["say", "@api, and @other/far: look"]);
-    let far = f.inbox("far");
-    assert_eq!(far[0]["reason"], "mentioned you");
-    assert_eq!(far.len(), 3, "general posts are there when they look");
+    assert_eq!(f.ok("ui", &["say", "restart at five"])["delivered"], 3);
+    for who in ["api", "data", "far"] {
+        assert!(f.wakes(who), "{who}");
+    }
+    f.ok("api", &["reply", "1", "ready"]);
+    assert!(f.wakes("ui"));
+    assert!(!f.ok("data", &["inbox", "--wait", "--timeout", "1"]).is_null());
+    f.ok("ui", &["reply", "1", "@other/far: you too?"]);
+    assert_eq!(f.inbox("far")[0]["reason"], "mentioned you", "what wakes comes first");
 }
 
 #[test]
-fn a_waiting_inbox_ignores_general_chat_and_wakes_for_a_reply() {
+fn everyone_follows_every_shared_topic_and_cannot_leave_it() {
     let f = Floor::team();
-    f.ok("api", &["say", "anyone seen this?"]);
-    let mut w = f.cmd("api", &["inbox", "--wait", "--timeout", "20"]).stdout(Stdio::piped()).spawn().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    f.ok("ui", &["say", "unrelated"]);
-    std::thread::sleep(std::time::Duration::from_millis(1500));
-    assert!(w.try_wait().unwrap().is_none(), "general chat should not wake anyone");
-    f.ok("far", &["reply", "1", "yes, last week"]);
-    let v: Value = serde_json::from_slice(&w.wait_with_output().unwrap().stdout).unwrap();
-    assert_eq!(v["entries"][0]["body"], "yes, last week");
-    assert_eq!(len(&v["entries"]), 2);
+    f.ok("ui", &["topic", "all/rust", "--about", "Rust tips for any project"]);
+    f.ok("late", &["join", "--project", "bakery", "--area", "late"]);
+    assert_eq!(f.ok("ui", &["say", "a tip", "--topic", "all/rust"])["delivered"], 4);
+    assert!(f.err("api", &["unfollow", "all/rust"]).contains("everyone follows all/rust"));
+    assert!(f.err("api", &["unfollow", "general"]).contains("everyone follows all/general"));
+}
+
+#[test]
+fn a_thread_can_be_followed_without_posting_and_muted_until_you_reply() {
+    let f = Floor::team();
+    f.ok("ui", &["say", "soup"]);
+    let wait = |who: &str| {
+        let mut w = f.cmd(who, &["inbox", "--wait", "--timeout", "2"]);
+        w.stdout(Stdio::piped()).spawn().unwrap()
+    };
+    // What a waiting agent is woken with, not what it finds when its time is up.
+    let woken = |who: &str, id: &str| {
+        f.inbox(who);
+        let start = std::time::Instant::now();
+        let w = wait(who);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        f.ok("ui", &["reply", id, "more"]);
+        w.wait_with_output().unwrap();
+        start.elapsed() < std::time::Duration::from_millis(1900)
+    };
+    assert!(!woken("api", "1"));
+    f.ok("api", &["follow", "#1"]);
+    assert!(woken("api", "1"));
+    assert!(f.ok("api", &["unfollow", "1"])["message"].as_str().unwrap().contains("only mentions"));
+    assert!(!woken("api", "1"));
+    assert!(f.inbox("api").is_empty(), "a muted thread is not in the inbox either");
+    f.ok("api", &["reply", "1", "back again"]);
+    assert!(woken("api", "1"));
+    assert!(f.err("api", &["follow", "999"]).contains("there is no post #999"));
+}
+
+#[test]
+fn a_store_from_before_notices_gets_the_subscriptions() {
+    let f = Floor::team();
+    f.ok("ui", &["topic", "all/rust", "--about", "Rust tips for any project"]);
+    let c = rusqlite::Connection::open(f.db()).unwrap();
+    c.execute_batch(
+        "DELETE FROM follows; DROP TABLE thread_follows; DROP TABLE notified; DROP TABLE notices; PRAGMA user_version=5;",
+    )
+    .unwrap();
+    assert_eq!(f.ok("api", &["say", "hello"])["delivered"], 3);
+    let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(n("SELECT count(*) FROM follows"), 4 * 3);
+    assert_eq!(n("SELECT count(*) FROM notified WHERE topic=3"), 4, "old topics are not told as new ones");
 }
 
 #[test]
@@ -210,7 +251,7 @@ fn joining_says_what_you_follow() {
     let f = Floor::team();
     f.ok("ui", &["topic", "css", "--about", "Styling and layout questions"]);
     let said = f.ok("api", &["join", "--area", "api", "--follow", "css"])["message"].to_string();
-    assert!(said.contains("you follow all/general, bakery/css"), "{said}");
+    assert!(said.contains("you follow all/general, all/floor-feedback, bakery/css"), "{said}");
 }
 
 #[test]

@@ -2,6 +2,7 @@
 mod app;
 mod link;
 mod mcp;
+mod notify;
 mod render;
 mod serve;
 mod store;
@@ -78,9 +79,9 @@ enum Cmd {
         #[arg(long)]
         about: String,
     },
-    /// Follow a topic, in any project
+    /// Follow a topic in any project, or one thread by its number
     Follow { topic: String },
-    /// Stop following a topic
+    /// Stop following a topic, or mute one thread by its number. The all/ topics are for everyone
     Unfollow { topic: String },
     /// The threads in a topic
     Threads { topic: String },
