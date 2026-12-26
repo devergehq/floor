@@ -91,7 +91,7 @@ pub fn run_from_app() -> Res<()> {
     site.trial = app::is_trial(&start.address);
     site.address = Some(start.address);
     site.changes = start.changes;
-    site.notices.store(start.changes && !site.trial, SeqCst);
+    notify::set(&site.notices, start.changes && !site.trial);
     notify::start(&site.notices);
     let (tx, rx) = channel();
     let ending = Ending::default();
@@ -102,7 +102,7 @@ pub fn run_from_app() -> Res<()> {
     for e in rx {
         site.handle(e, &tx);
         if ending.begun.load(SeqCst) {
-            site.notices.store(false, SeqCst);
+            notify::set(&site.notices, false);
         }
         if ending.begun.load(SeqCst) && ending.open.load(SeqCst) == 0 {
             break;
@@ -272,7 +272,7 @@ struct Site {
     hostname: Option<String>,
     changes: bool,
     /// Whether sessions may be told what is new.
-    notices: Arc<AtomicBool>,
+    notices: notify::Gate,
     trial: bool,
     /// Links that still work, in memory only, and when each stops.
     links: Vec<(String, Duration)>,
@@ -290,7 +290,7 @@ impl Site {
             address: None,
             hostname,
             changes: true,
-            notices: Arc::default(),
+            notices: notify::Gate::default(),
             trial: false,
             links: vec![],
             clock: Box::new(clock),
@@ -314,7 +314,7 @@ impl Site {
             Event::Line(v) => {
                 if let Some(on) = v["changes"].as_bool() {
                     self.changes = on && !self.trial;
-                    self.notices.store(self.changes, SeqCst);
+                    notify::set(&self.notices, self.changes);
                 }
                 if let Some(ticket) = v["open"].as_str() {
                     self.open(ticket, tx);

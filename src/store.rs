@@ -117,6 +117,8 @@ pub struct News {
     pub posts: Vec<NewsPost>,
     /// Name and description.
     pub topics: Vec<(String, String)>,
+    /// The topics near an agent that never had a notice.
+    pub around: Vec<String>,
     pub entry: i64,
     pub topic: i64,
 }
@@ -897,6 +899,16 @@ impl Store {
         Ok(self.db.query_row("SELECT EXISTS (SELECT 1 FROM notices_off)", [], |r| r.get(0))?)
     }
 
+    /// The same, looked at by a thread that has no store. If it can't be read, nothing may be sent.
+    pub fn switched_off(path: &Path) -> bool {
+        let look = || -> Res<bool> {
+            let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            c.busy_timeout(Duration::from_secs(1))?;
+            Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM notices_off)", [], |r| r.get(0))?)
+        };
+        look().unwrap_or(true)
+    }
+
     /// The user's switch for all notices. Without `on` it only says how it stands.
     pub fn notices(&self, on: Option<bool>) -> Res<Value> {
         match on {
@@ -937,7 +949,8 @@ impl Store {
             .db
             .prepare_cached(
                 "SELECT e.id,e.project||'/'||e.area,e.reply_to,d.reason,e.body FROM deliveries d JOIN entries e ON e.id=d.entry_id
-                 WHERE d.agent_id=?1 AND d.entry_id>?2 AND d.entry_id<=?3 AND d.read_at IS NULL AND NOT d.quiet ORDER BY e.id",
+                 WHERE d.agent_id=?1 AND d.entry_id>?2 AND d.entry_id<=?3 AND d.read_at IS NULL AND NOT d.quiet
+                 ORDER BY d.reason LIKE 'you follow%',e.id",
             )?
             .query_map([agent, told, entry], |r| {
                 Ok(NewsPost { id: r.get(0)?, from: r.get(1)?, reply_to: r.get(2)?, why: r.get(3)?, body: r.get(4)? })
@@ -952,7 +965,18 @@ impl Store {
             )?
             .query_map([agent, told_topic, topic], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
-        Ok((!posts.is_empty() || !topics.is_empty()).then_some(News { posts, topics, entry, topic }))
+        if posts.is_empty() && topics.is_empty() {
+            return Ok(None);
+        }
+        let around: Vec<String> = self
+            .db
+            .prepare_cached(
+                "SELECT name FROM topics WHERE id<=?2 AND NOT EXISTS (SELECT 1 FROM notices WHERE agent_id=?1)
+                 AND substr(name,1,instr(name,'/')-1) IN ('all',(SELECT project FROM agents WHERE id=?1)) ORDER BY id",
+            )?
+            .query_map([agent, told_topic], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(Some(News { posts, topics, around, entry, topic }))
     }
 
     pub fn told(&mut self, agent: i64, n: &News) -> Res<()> {
@@ -1349,7 +1373,13 @@ fn follow_in(c: &Connection, me: &Agent, name: &str, by: By) -> Res<()> {
     Ok(())
 }
 
+/// For everyone who joins. To someone new, what is there already is not news.
 fn follow_shared(c: &Connection, agent: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "INSERT OR IGNORE INTO notified
+         SELECT ?1,(SELECT COALESCE(max(id),0) FROM entries),(SELECT COALESCE(max(id),0) FROM topics)",
+        [agent],
+    )?;
     c.execute("INSERT OR IGNORE INTO follows SELECT ?1,id FROM topics WHERE name LIKE 'all/%'", [agent])
 }
 

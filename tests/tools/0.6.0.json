@@ -112,7 +112,7 @@
           "type": "boolean"
         },
         "topic": {
-          "description": "`name` in your project, `project/name` in another, or the number of a post for its thread",
+          "description": "`name` in your project, `project/name` in another, or for one thread the number of a post in it, as text: `\"12\"`",
           "type": "string"
         }
       },

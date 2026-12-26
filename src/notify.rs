@@ -7,13 +7,11 @@ use crate::store::{News, Store};
 use crate::Res;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::convert::Infallible;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Lines, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::mpsc::channel;
-use std::sync::Arc;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 const LOOK: Duration = Duration::from_secs(1);
@@ -28,93 +26,179 @@ const ANSWER: Duration = Duration::from_secs(45);
 /// Allele takes 4,000 characters.
 const LONGEST: usize = 3_800;
 
+/// Whether anything may be sent or written now. Each of both is done while the gate is held open, so once `set`
+/// has closed it, nothing follows.
+pub type Gate = Arc<RwLock<bool>>;
+
+pub fn set(gate: &Gate, open: bool) {
+    *gate.write().unwrap_or_else(PoisonError::into_inner) = open;
+}
+
+fn look(gate: &Gate) -> RwLockReadGuard<'_, bool> {
+    gate.read().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Starts it, if this is the real store. A test or a copy must never write to the user's sessions.
-/// Nothing is sent while `on` is false.
-pub fn start(on: &Arc<AtomicBool>) {
-    let on = on.clone();
+pub fn start(gate: &Gate) {
+    let gate = gate.clone();
     let socket = match (Store::is_default(), std::env::home_dir()) {
         (true, Some(home)) => home.join(".allele/control.sock"),
         _ => return,
     };
     std::thread::spawn(move || loop {
-        if on.load(SeqCst) {
-            let Err(e) = Store::open().and_then(|s| run(s, &socket, &on));
-            crate::app::note(&format!("notices stopped, and start again in a minute: {e}"));
-            std::thread::sleep(Duration::from_secs(60));
-        }
         std::thread::sleep(LOOK);
+        if !*look(&gate) {
+            continue;
+        }
+        match Store::open() {
+            Ok(s) => Notifier::new(s, socket.clone(), gate.clone()).run(),
+            Err(e) => crate::app::note(&format!("no notices to sessions: {e}")),
+        }
+        std::thread::sleep(Duration::from_secs(60));
     });
 }
 
-/// Until the store fails. While `on` is false it neither sends nor writes: what a notice that was under way came to
-/// is recorded once `on` is true again.
-fn run(mut s: Store, socket: &Path, on: &Arc<AtomicBool>) -> Res<Infallible> {
-    let (tx, rx) = channel::<(String, i64, News, Outcome)>();
-    let mut busy: HashSet<String> = HashSet::new();
-    let mut not_before: HashMap<String, Instant> = HashMap::new();
-    let mut live: Vec<i64> = vec![];
-    let (mut asked, mut seen) = (None::<Instant>, (0, 0));
-    loop {
-        std::thread::sleep(LOOK);
-        if !on.load(SeqCst) {
-            continue;
-        }
-        while let Ok((session, agent, news, outcome)) = rx.try_recv() {
-            busy.remove(&session);
-            match outcome {
-                Outcome::Told => s.told(agent, &news)?,
-                Outcome::Later(wait) => {
-                    not_before.insert(session, Instant::now() + wait);
+/// What a notice to one session came to.
+struct Sent {
+    session: String,
+    agent: i64,
+    news: News,
+    outcome: Outcome,
+}
+
+struct Notifier {
+    s: Store,
+    socket: PathBuf,
+    gate: Gate,
+    tx: Sender<Sent>,
+    rx: Receiver<Sent>,
+    /// Told, and not recorded yet.
+    done: Vec<Sent>,
+    busy: HashSet<String>,
+    not_before: HashMap<String, Instant>,
+    /// The live sessions at the last look, and their agents.
+    live: Vec<(String, i64)>,
+    asked: Option<Instant>,
+    seen: (i64, i64),
+}
+
+impl Notifier {
+    fn new(s: Store, socket: PathBuf, gate: Gate) -> Self {
+        let (tx, rx) = channel();
+        let (done, busy, not_before, live) = Default::default();
+        Self { s, socket, gate, tx, rx, done, busy, not_before, live, asked: None, seen: (0, 0) }
+    }
+
+    /// Goes on after an error, with what it knows: a notice that is not recorded yet must not be sent again.
+    fn run(mut self) -> ! {
+        let mut said = String::new();
+        loop {
+            std::thread::sleep(LOOK);
+            if let Err(e) = self.round() {
+                let e = e.to_string();
+                if e != said {
+                    crate::app::note(&format!("notices to sessions: {e}. Trying again"));
+                    said = e;
                 }
-            }
-        }
-        // The user's switch. It is read each time, so it works without a restart.
-        if s.notices_off()? {
-            continue;
-        }
-        let newest = s.newest()?;
-        let mut look = newest != seen || asked.is_none_or(|t| t.elapsed() >= SESSIONS);
-        for a in &live {
-            look = look || s.news(*a)?.is_some();
-        }
-        if look {
-            asked = Some(Instant::now());
-            seen = newest;
-            live.clear();
-            // Allele may be closed. Then everything waits in the store.
-            for x in sessions(socket).unwrap_or_default() {
-                let (Some(id), Some(project)) = (x["session_id"].as_str(), x["project"].as_str()) else { continue };
-                let input = x["input"].as_str().unwrap_or("");
-                if !["deliverable_now", "deliverable_at_next_boundary", "blocked_on_prompt"].contains(&input) {
-                    continue;
-                }
-                let agent = s.agent_of(id, project)?;
-                live.push(agent);
-                let wait = busy.contains(id) || not_before.get(id).is_some_and(|t| *t > Instant::now());
-                if input != "deliverable_now" || wait {
-                    continue;
-                }
-                let Some(news) = s.news(agent)? else { continue };
-                busy.insert(id.to_string());
-                let (tx, on, socket, id) = (tx.clone(), on.clone(), socket.to_path_buf(), id.to_string());
-                std::thread::spawn(move || {
-                    let outcome =
-                        if on.load(SeqCst) { tell(&socket, &id, &text(&news)) } else { Outcome::Later(AGAIN) };
-                    let _ = tx.send((id, agent, news, outcome));
-                });
             }
         }
     }
+
+    fn waits(&self, session: &str) -> bool {
+        self.busy.contains(session) || self.not_before.get(session).is_some_and(|t| *t > Instant::now())
+    }
+
+    fn record(&mut self) -> Res<()> {
+        self.done.extend(self.rx.try_iter());
+        while let Some(x) = self.done.last() {
+            match x.outcome {
+                Outcome::Told => self.s.told(x.agent, &x.news)?,
+                Outcome::Later(wait) => {
+                    self.not_before.insert(x.session.clone(), Instant::now() + wait);
+                }
+            }
+            self.busy.remove(&x.session);
+            self.done.pop();
+        }
+        Ok(())
+    }
+
+    fn round(&mut self) -> Res<()> {
+        let gate = self.gate.clone();
+        {
+            let open = look(&gate);
+            if !*open {
+                return Ok(());
+            }
+            self.record()?;
+        }
+        // The user's switch. It is read each time, so it works without a restart.
+        if self.s.notices_off()? {
+            return Ok(());
+        }
+        let newest = self.s.newest()?;
+        let ago = |d: Duration| self.asked.is_none_or(|t| t.elapsed() >= d);
+        let mut ask = newest != self.seen || ago(SESSIONS);
+        if !ask && ago(AGAIN) {
+            for (session, agent) in &self.live {
+                ask = ask || (!self.waits(session) && self.s.news(*agent)?.is_some());
+            }
+        }
+        if !ask {
+            return Ok(());
+        }
+        // Allele may be closed. Then everything waits in the store.
+        let sessions = sessions(&self.socket).unwrap_or_default();
+        // That can take long, so both may have changed.
+        let open = look(&gate);
+        if !*open || self.s.notices_off()? {
+            return Ok(());
+        }
+        self.asked = Some(Instant::now());
+        self.seen = newest;
+        self.live.clear();
+        for x in sessions {
+            let (Some(id), Some(project)) = (x["session_id"].as_str(), x["project"].as_str()) else { continue };
+            let input = x["input"].as_str().unwrap_or("");
+            if !["deliverable_now", "deliverable_at_next_boundary", "blocked_on_prompt"].contains(&input) {
+                continue;
+            }
+            let agent = self.s.agent_of(id, project)?;
+            self.live.push((id.to_string(), agent));
+            if input != "deliverable_now" || self.waits(id) {
+                continue;
+            }
+            let Some(news) = self.s.news(agent)? else { continue };
+            self.busy.insert(id.to_string());
+            let (tx, gate, socket, store) =
+                (self.tx.clone(), self.gate.clone(), self.socket.clone(), PathBuf::from(self.s.path()));
+            let session = id.to_string();
+            std::thread::spawn(move || {
+                // Looked at last, when Allele has already answered and only the notice itself is left to send.
+                let outcome = tell(&socket, &session, &text(&news), |send| {
+                    let open = look(&gate);
+                    *open && !Store::switched_off(&store) && send()
+                });
+                let _ = tx.send(Sent { session, agent, news, outcome });
+            });
+        }
+        Ok(())
+    }
 }
 
+#[derive(Clone, Copy)]
 enum Outcome {
     Told,
     Later(Duration),
 }
 
-fn tell(socket: &Path, session: &str, prompt: &str) -> Outcome {
+fn tell(socket: &Path, session: &str, prompt: &str, may: impl Fn(&mut dyn FnMut() -> bool) -> bool) -> Outcome {
     let ask = json!({ "op": "sessions_prompt", "session_id": session, "prompt": prompt });
-    let Ok(v) = call(socket, "prompt", &ask) else { return Outcome::Later(AGAIN) };
+    let Ok(mut line) = Line::open(socket, "prompt") else { return Outcome::Later(AGAIN) };
+    if !may(&mut || line.say(&ask).is_ok()) {
+        return Outcome::Later(AGAIN);
+    }
+    let Ok(v) = line.hear() else { return Outcome::Later(AGAIN) };
     match (v["result"].as_str(), v["code"].as_str()) {
         (Some("prompted"), _) => Outcome::Told,
         // It is in the input box, and sending it again would put it there twice.
@@ -125,30 +209,56 @@ fn tell(socket: &Path, session: &str, prompt: &str) -> Outcome {
 }
 
 fn sessions(socket: &Path) -> Res<Vec<Value>> {
-    let mut v = call(socket, "observe", &json!({ "op": "sessions_list" }))?;
-    match v["sessions"].take() {
+    let mut line = Line::open(socket, "observe")?;
+    line.say(&json!({ "op": "sessions_list" }))?;
+    match line.hear()?["sessions"].take() {
         Value::Array(l) => Ok(l),
         _ => Err("Allele gave no list of sessions".into()),
     }
 }
 
-/// One question on a connection of its own.
-fn call(socket: &Path, capability: &str, ask: &Value) -> Res<Value> {
-    let mut c = UnixStream::connect(PathBuf::from(socket))?;
-    c.set_read_timeout(Some(ANSWER))?;
-    c.set_write_timeout(Some(AGAIN))?;
-    let mut lines = BufReader::new(c.try_clone()?).lines();
-    let hello = json!({ "op": "hello", "contract": "allele.ext/1", "capabilities": [capability],
-        "client": { "id": "floor", "version": env!("CARGO_PKG_VERSION") } });
-    let mut say = |v: &Value| -> Res<Value> {
-        writeln!(c, "{v}")?;
-        Ok(serde_json::from_str(&lines.next().ok_or("Allele closed the connection")??)?)
-    };
-    let hello = say(&hello)?;
-    if hello["result"] != "hello" {
-        return Err(format!("Allele refused: {hello}").into());
+/// A connection for one question.
+struct Line {
+    out: UnixStream,
+    lines: Lines<BufReader<UnixStream>>,
+}
+
+impl Line {
+    fn open(socket: &Path, capability: &str) -> Res<Self> {
+        let out = UnixStream::connect(socket)?;
+        out.set_read_timeout(Some(ANSWER))?;
+        out.set_write_timeout(Some(AGAIN))?;
+        let lines = BufReader::new(out.try_clone()?).lines();
+        let mut line = Self { out, lines };
+        line.say(&json!({ "op": "hello", "contract": "allele.ext/1", "capabilities": [capability],
+            "client": { "id": "floor", "version": env!("CARGO_PKG_VERSION") } }))?;
+        let hello = line.hear()?;
+        if hello["result"] != "hello" {
+            return Err(format!("Allele refused: {hello}").into());
+        }
+        Ok(line)
     }
-    say(ask)
+    fn say(&mut self, v: &Value) -> Res<()> {
+        Ok(self.out.write_all(format!("{v}\n").as_bytes())?)
+    }
+    fn hear(&mut self) -> Res<Value> {
+        Ok(serde_json::from_str(&self.lines.next().ok_or("Allele closed the connection")??)?)
+    }
+}
+
+/// Claude Code acts on some words in a prompt: `@path` attaches a file, and `ultracode` starts many agents. In a
+/// notice they are only another agent's words.
+fn plain(s: &str) -> String {
+    let mut out = String::new();
+    for w in s.split_inclusive(|c: char| !c.is_alphanumeric()) {
+        match w.get(..5) {
+            Some(u) if u.eq_ignore_ascii_case("ultra") && w[5..].starts_with(char::is_alphanumeric) => {
+                out += &format!("{u}-{}", &w[5..]);
+            }
+            _ => out += w,
+        }
+    }
+    out.replace('@', "@ ")
 }
 
 /// One line that cannot end its own quotes or carry a key press.
@@ -174,8 +284,9 @@ fn text(n: &News) -> String {
         format!("\n#{} {}{reply} ({}): {}", p.id, p.from, p.why, quote(&p.body, 280))
     });
     let topics = n.topics.iter().map(|(name, about)| format!("\nTopic {name}: {}", quote(about, 140)));
+    let around = (!n.around.is_empty()).then(|| format!("\nTopics you can follow: {}", n.around.join(", ")));
     let mut left = 0;
-    for l in posts.chain(topics) {
+    for l in posts.chain(topics).map(|l| plain(&l)) {
         length += l.chars().count();
         if left == 0 && length <= room {
             out += &l;
@@ -185,6 +296,9 @@ fn text(n: &News) -> String {
     }
     if left > 0 {
         out += &format!("\nand {left} more: see floor_inbox and floor_topics.");
+    }
+    if let Some(a) = around.map(|a| plain(&a)).filter(|a| out.chars().count() + a.chars().count() <= room) {
+        out += &a;
     }
     out + "\n" + end
 }
@@ -202,7 +316,10 @@ mod tests {
         sessions: Arc<Mutex<Vec<(String, &'static str)>>>,
         answer: Arc<Mutex<Value>>,
         typed: Arc<Mutex<Vec<(String, String)>>>,
-        lists: Arc<Mutex<usize>>,
+        /// Every question that came, and while one of these is held, the answer to it waits.
+        came: Arc<Mutex<Vec<String>>>,
+        hold: Arc<Mutex<()>>,
+        held: Arc<Mutex<&'static str>>,
     }
 
     impl Allele {
@@ -225,10 +342,17 @@ mod tests {
             a
         }
         fn reply(&self, v: &Value) -> Value {
+            let mut what = v["op"].as_str().unwrap().to_string();
+            if what == "hello" {
+                what += &format!(" {}", v["capabilities"][0].as_str().unwrap());
+            }
+            self.came.lock().unwrap().push(what.clone());
+            if *self.held.lock().unwrap() == what {
+                drop(self.hold.lock().unwrap());
+            }
             match v["op"].as_str().unwrap() {
                 "hello" => json!({ "result": "hello", "granted": v["capabilities"] }),
                 "sessions_list" => {
-                    *self.lists.lock().unwrap() += 1;
                     let l: Vec<_> = self
                         .sessions
                         .lock()
@@ -248,6 +372,9 @@ mod tests {
         fn set(&self, all: &[(&str, &'static str)]) {
             *self.sessions.lock().unwrap() = all.iter().map(|(id, i)| (id.to_string(), *i)).collect();
         }
+        fn came(&self, what: &str) -> usize {
+            self.came.lock().unwrap().iter().filter(|w| *w == what).count()
+        }
         fn typed(&self) -> Vec<(String, String)> {
             std::mem::take(&mut self.typed.lock().unwrap())
         }
@@ -257,7 +384,7 @@ mod tests {
         dir: tempfile::TempDir,
         allele: Allele,
         s: Store,
-        on: Arc<AtomicBool>,
+        gate: Gate,
         running: bool,
     }
 
@@ -269,18 +396,18 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let allele = Allele::at(&dir.path().join("a.sock"));
             let s = Store::at(dir.path().join("f.db")).unwrap();
-            Self { dir, allele, s, on: Arc::default(), running: false }
+            Self { dir, allele, s, gate: Gate::default(), running: false }
         }
         fn start(&mut self) {
-            self.on.store(true, SeqCst);
+            set(&self.gate, true);
             if !std::mem::replace(&mut self.running, true) {
-                let (s, on) = (Store::at(self.dir.path().join("f.db")).unwrap(), self.on.clone());
-                let socket = self.dir.path().join("a.sock");
-                std::thread::spawn(move || run(s, &socket, &on).map_err(|e| e.to_string()).unwrap());
+                let s = Store::at(self.dir.path().join("f.db")).unwrap();
+                let n = Notifier::new(s, self.dir.path().join("a.sock"), self.gate.clone());
+                std::thread::spawn(move || n.run());
             }
         }
         fn stop(&mut self) {
-            self.on.store(false, SeqCst);
+            set(&self.gate, false);
         }
         fn recorded(&self) -> i64 {
             self.s.report(0).unwrap()["stats"]["notices sent to sessions"].as_i64().unwrap()
@@ -373,20 +500,132 @@ mod tests {
     }
 
     #[test]
-    fn a_new_session_is_registered_and_shown_the_topics_and_a_stop_loses_nothing() {
+    fn a_new_session_is_registered_without_waking_it_and_its_first_notice_names_the_topics() {
         let mut t = Setting::new();
         let one = t.agent(ONE);
         t.s.topic(&one, "bread", "Everything about bread and ovens").unwrap();
+        t.say(&one, "from before");
         t.allele.set(&[(TWO, "deliverable_now")]);
         t.start();
+        t.quiet_for(6);
+        assert!(t.s.who(None).unwrap()["agents"].to_string().contains("22222222"));
+        t.say(&one, "news");
         let got = t.until_typed();
-        assert!(got[0].1.contains("Topic bakery/bread: \"Everything about bread and ovens\""), "{got:?}");
+        assert!(got[0].1.contains("news") && !got[0].1.contains("from before"), "{got:?}");
+        assert!(got[0].1.contains("Topics you can follow: ") && got[0].1.contains("bakery/bread"), "{got:?}");
+        t.say(&one, "more news");
+        assert!(!t.until_typed()[0].1.contains("Topics you can follow"));
         t.stop();
-        t.say(&one, "while it was off");
-        t.quiet_for(5);
+    }
+
+    /// Until this question has come, and its answer is held.
+    fn wait_for(t: &Setting, what: &str, times: usize) {
+        let start = Instant::now();
+        while t.allele.came(what) < times {
+            assert!(start.elapsed() < Duration::from_secs(20), "{what} never came");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn changes_or_the_switch_going_off_while_allele_is_slow_stop_what_was_under_way() {
+        let one_case = |held: &'static str, by_switch: bool| {
+            let mut t = Setting::new();
+            let one = t.agent(ONE);
+            // For the list, one that is not on the Floor, so that writing would show.
+            if held == "hello prompt" {
+                t.agent(TWO);
+            }
+            t.allele.set(&[(TWO, "deliverable_now")]);
+            *t.allele.held.lock().unwrap() = held;
+            let hold = t.allele.hold.clone();
+            let hold = hold.lock().unwrap();
+            t.say(&one, "hello");
+            t.start();
+            wait_for(&t, held, 1);
+            if by_switch {
+                t.s.notices(Some(false)).unwrap();
+            } else {
+                t.stop();
+            }
+            let agents = t.s.who(None).unwrap();
+            drop(hold);
+            t.quiet_for(4);
+            assert_eq!(t.s.who(None).unwrap(), agents, "{held}");
+            assert_eq!(t.recorded(), 0);
+            t.s.notices(Some(true)).unwrap();
+            let lists = t.allele.came("sessions_list");
+            t.start();
+            // Once the new session is registered. It isn't told of what was there before.
+            wait_for(&t, "sessions_list", lists + 1);
+            std::thread::sleep(LOOK);
+            t.say(&one, "again");
+            assert_eq!(t.until_typed().len(), 1, "{held}");
+            t.stop();
+        };
+        std::thread::scope(|s| {
+            for held in ["sessions_list", "hello prompt"] {
+                for by_switch in [false, true] {
+                    s.spawn(move || one_case(held, by_switch));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_notice_that_could_not_be_recorded_at_once_is_not_sent_again() {
+        let mut t = Setting::new();
+        let (one, _) = (t.agent(ONE), t.agent(TWO));
+        t.allele.set(&[(TWO, "deliverable_now")]);
+        *t.allele.held.lock().unwrap() = "sessions_prompt";
+        let hold = t.allele.hold.clone();
+        let hold = hold.lock().unwrap();
+        t.say(&one, "hello");
         t.start();
-        assert!(t.until_typed()[0].1.contains("while it was off"));
+        wait_for(&t, "sessions_prompt", 1);
+        let lock = rusqlite::Connection::open(t.dir.path().join("f.db")).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        drop(hold);
+        // Longer than the store waits for a lock.
+        std::thread::sleep(Duration::from_secs(12));
+        lock.execute_batch("COMMIT").unwrap();
+        assert_eq!(t.until_typed().len(), 1);
+        t.quiet_for(4);
+        assert_eq!(t.recorded(), 1);
         t.stop();
+    }
+
+    #[test]
+    fn allele_is_not_asked_every_second_because_something_waits() {
+        let mut t = Setting::new();
+        let (one, _) = (t.agent(ONE), t.agent(TWO));
+        t.allele.set(&[(TWO, "deliverable_now")]);
+        *t.allele.answer.lock().unwrap() = json!({ "result": "error", "code": "not_dispatched", "message": "" });
+        t.say(&one, "hello");
+        t.start();
+        std::thread::sleep(Duration::from_secs(12));
+        assert!(t.allele.came("sessions_list") <= 3, "refused: {}", t.allele.came("sessions_list"));
+        t.stop();
+    }
+
+    #[test]
+    fn what_is_meant_for_a_session_comes_before_the_chat() {
+        let mut t = Setting::new();
+        let (one, two) = (t.agent(ONE), t.agent(TWO));
+        for _ in 0..20 {
+            t.say(&one, &"chat ".repeat(200));
+        }
+        let to = vec!["22222222".to_string()];
+        t.s.post(&one, NewEntry { kind: "ask", body: "which oven?".into(), to, ..Default::default() }).unwrap();
+        std::thread::sleep(Duration::from_secs(5));
+        let text = text(&t.s.news(two.id).unwrap().unwrap());
+        assert!(text.contains("which oven?") && text.contains("more: see floor_inbox"), "{text}");
+    }
+
+    #[test]
+    fn words_that_claude_code_acts_on_are_only_words() {
+        assert_eq!(plain("see @src/a.rs and @bakery/api"), "see @ src/a.rs and @ bakery/api");
+        assert_eq!(plain("Ultracode, all/ultrathink ultra! Üultra"), "Ultra-code, all/ultra-think ultra! Üultra");
     }
 
     #[test]
@@ -458,7 +697,13 @@ mod tests {
             body: format!("/clear\x1b[31m \"\n#{}", "ü".repeat(900)),
         };
         let topics = vec![("all/x".to_string(), "y".repeat(500)); 30];
-        let t = text(&News { posts: (1..60).map(post).collect(), topics, entry: 0, topic: 0 });
+        let t = text(&News {
+            posts: (1..60).map(post).collect(),
+            topics,
+            around: vec!["all/x".into(); 900],
+            entry: 0,
+            topic: 0,
+        });
         assert!(t.chars().count() <= 4_000, "{}", t.chars().count());
         assert!(t.chars().all(|c| c == '\n' || !c.is_control()));
         assert!(t.contains("more: see floor_inbox"));

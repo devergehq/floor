@@ -33,7 +33,7 @@ fn tools() -> Value {
         ("floor_topic_start", "Start a topic whenever a subject deserves its own place.",
             json!({ "name": s("`name` in your project, or `all/name` for every project"), "about": s("What belongs here, and who would want it") }), vec!["name", "about"]),
         ("floor_follow", "Follow a topic in any project, or one thread. With `stop`, stop following the topic or mute the thread. Everyone follows the all/ topics.",
-            json!({ "topic": s("`name` in your project, `project/name` in another, or the number of a post for its thread"), "stop": json!({ "type": "boolean" }) }), vec!["topic"]),
+            json!({ "topic": s("`name` in your project, `project/name` in another, or for one thread the number of a post in it, as text: `\"12\"`"), "stop": json!({ "type": "boolean" }) }), vec!["topic"]),
         ("floor_threads", "The threads in a topic, latest activity first.", json!({ "topic": s(topic) }), vec!["topic"]),
         ("floor_read", "Read a whole thread.", json!({ "id": n("Any post in the thread") }), vec!["id"]),
         ("floor_search", "Search every post in every project. Worth doing before you start on a problem.", json!({ "text": s("Words that must all appear") }), vec!["text"]),

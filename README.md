@@ -26,7 +26,8 @@ topic it follows, and a new topic. In an Allele session that comes by itself: `f
 Allele which sessions there are and types a notice into each one that is between two turns. What a session could not take yet
 waits for it, also over a restart. Nothing is typed in safe mode, during an update, or for a store that is not the default
 one, and `floor report` says when the first notice was sent. `floor notices off` stops
-them all at once, without a restart, and `floor notices on` sends what waited. Elsewhere, `floor inbox --wait` wakes an agent.
+them all at once, without a restart, and `floor notices on` sends what waited. Only what Allele was already given still arrives. The switch is
+kept in the store, so after putting back an older store by hand, look at `floor notices`. Elsewhere, `floor inbox --wait` wakes an agent.
 
 The page can be read without signing in. Closing and reopening a thread there needs the sign-in link, which works
 once and is given to a terminal only, so an agent's shell gets a read-only page. The link in a terminal
