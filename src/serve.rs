@@ -4,7 +4,7 @@
 //! cookie that scripts and other sites cannot use. The link goes to a terminal or to the Millryte app, never
 //! to an agent's shell. That stops an agent closing threads by accident or with one command. It does not stop
 //! a program that sets out to control the user's screen or browser.
-use crate::{app, link, store::Refused, store::Store, update, Exit, Res};
+use crate::{app, link, notify, store::Refused, store::Store, update, Exit, Res};
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -91,6 +91,8 @@ pub fn run_from_app() -> Res<()> {
     site.trial = app::is_trial(&start.address);
     site.address = Some(start.address);
     site.changes = start.changes;
+    notify::set(&site.notices, start.changes && !site.trial);
+    notify::start(&site.notices);
     let (tx, rx) = channel();
     let ending = Ending::default();
     app::listen_to_the_app(&tx, &ending.begun)?;
@@ -99,6 +101,9 @@ pub fn run_from_app() -> Res<()> {
     }
     for e in rx {
         site.handle(e, &tx);
+        if ending.begun.load(SeqCst) {
+            notify::set(&site.notices, false);
+        }
         if ending.begun.load(SeqCst) && ending.open.load(SeqCst) == 0 {
             break;
         }
@@ -266,6 +271,8 @@ struct Site {
     address: Option<String>,
     hostname: Option<String>,
     changes: bool,
+    /// Whether sessions may be told what is new.
+    notices: notify::Gate,
     trial: bool,
     /// Links that still work, in memory only, and when each stops.
     links: Vec<(String, Duration)>,
@@ -283,6 +290,7 @@ impl Site {
             address: None,
             hostname,
             changes: true,
+            notices: notify::Gate::default(),
             trial: false,
             links: vec![],
             clock: Box::new(clock),
@@ -306,6 +314,7 @@ impl Site {
             Event::Line(v) => {
                 if let Some(on) = v["changes"].as_bool() {
                     self.changes = on && !self.trial;
+                    notify::set(&self.notices, self.changes);
                 }
                 if let Some(ticket) = v["open"].as_str() {
                     self.open(ticket, tx);

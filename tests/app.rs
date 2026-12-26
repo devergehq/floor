@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const MS: Duration = Duration::from_millis(1);
-const VERSION: i64 = 5;
+const VERSION: i64 = 6;
 
 fn floor(dir: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_floor"));
@@ -1044,4 +1044,60 @@ fn mcp_says_that_its_tools_can_change() {
     assert_eq!(v["result"]["capabilities"]["tools"]["listChanged"], true);
     drop(c.stdin.take());
     assert!(c.wait().unwrap().success());
+}
+
+/// A home of its own, with a socket where Allele's would be. Counts who comes, and answers nobody.
+fn home_with_allele() -> (TempDir, std::os::unix::net::UnixListener) {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join(".allele")).unwrap();
+    let l = std::os::unix::net::UnixListener::bind(d.path().join(".allele/control.sock")).unwrap();
+    l.set_nonblocking(true).unwrap();
+    (d, l)
+}
+
+#[test]
+fn only_the_real_store_run_by_the_app_with_changes_on_contacts_allele() {
+    let from_app = |d: &TempDir| {
+        let mut c = floor(d.path(), &["serve", "--from-app"]);
+        c.env("HOME", d.path()).env_remove("FLOOR_DB");
+        c
+    };
+    let (real, real_l) = home_with_allele();
+    let real_app = App::start_with(from_app(&real));
+    // The same, but updating. `changes` comes later.
+    let (off, off_l) = home_with_allele();
+    let mut off_app = App::start_as(from_app(&off), "floor", true);
+    // Another store than the default one: a test's or a copy.
+    let (other, other_l) = home_with_allele();
+    let mut c = from_app(&other);
+    c.env("FLOOR_DB", other.path().join("copy.db"));
+    let other_app = App::start_with(c);
+    // In safe mode, on a copy.
+    let (safe, safe_l) = home_with_allele();
+    let mut c = from_app(&safe);
+    c.env("FLOOR_DB", safe.path().join("copy.db")).env("MILLRYTE_SAFE_MODE", "1");
+    let safe_app = App::start_as(c, "my-copy", true);
+    // Started by hand on the default store.
+    let (hand, hand_l) = home_with_allele();
+    let mut c = floor(hand.path(), &["serve", "--port", "0"]);
+    c.env("HOME", hand.path()).env_remove("FLOOR_DB").stdout(Stdio::null()).stderr(Stdio::null());
+    let mut by_hand = c.spawn().unwrap();
+
+    assert!(soon(10_000 * MS, || real_l.accept().is_ok()), "the real one asks Allele");
+    std::thread::sleep(3_000 * MS);
+    for (name, l) in
+        [("while updating", &off_l), ("another store", &other_l), ("safe mode", &safe_l), ("by hand", &hand_l)]
+    {
+        assert!(l.accept().is_err(), "{name}");
+    }
+    off_app.tell("{\"changes\":true}");
+    assert!(soon(10_000 * MS, || off_l.accept().is_ok()), "once the update is over");
+    by_hand.kill().unwrap();
+    by_hand.wait().unwrap();
+    // Allele that never answers must not hold up the end.
+    for app in [real_app, off_app, other_app, safe_app] {
+        let start = Instant::now();
+        assert_eq!(app.end().0, Some(0));
+        assert!(start.elapsed() < 3_000 * MS);
+    }
 }

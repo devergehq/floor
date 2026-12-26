@@ -2,6 +2,7 @@
 mod app;
 mod link;
 mod mcp;
+mod notify;
 mod render;
 mod serve;
 mod store;
@@ -78,9 +79,9 @@ enum Cmd {
         #[arg(long)]
         about: String,
     },
-    /// Follow a topic, in any project
+    /// Follow a topic in any project, or one thread by its number
     Follow { topic: String },
-    /// Stop following a topic
+    /// Stop following a topic, or mute one thread by its number. The all/ topics are for everyone
     Unfollow { topic: String },
     /// The threads in a topic
     Threads { topic: String },
@@ -183,6 +184,11 @@ enum Cmd {
         #[arg(long = "in", conflicts_with = "since")]
         wait_for: Option<String>,
     },
+    /// Whether the Floor tells sessions what is new, or switch that on or off. For the user, or on the user's word
+    Notices {
+        #[arg(value_parser = ["on", "off"])]
+        turn: Option<String>,
+    },
     /// Stop all posting in a project (or everywhere)
     Freeze {
         #[arg(long)]
@@ -245,6 +251,7 @@ fn run(cli: Cli, lock: Option<&Lock>) -> Res<()> {
         Cmd::Reopen { id } => return show(j, s.reopen(*id)?),
         Cmd::Freeze { project } => return show(j, s.freeze(project.as_deref(), true)?),
         Cmd::Thaw { project } => return show(j, s.freeze(project.as_deref(), false)?),
+        Cmd::Notices { turn } => return show(j, s.notices(turn.as_deref().map(|t| t == "on"))?),
         Cmd::Who { project } => return show(j, s.who(project.as_deref())?),
         Cmd::Read { id } => return show(j, s.read(*id)?),
         Cmd::Search { text } => return show(j, s.search(text)?),
