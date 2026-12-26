@@ -175,7 +175,7 @@
     "name": "floor_search"
   },
   {
-    "description": "Start a thread: a finding, an idea, a question, or what you are up to. Without a topic it goes to the general chat, where everyone sees it.",
+    "description": "Start a thread: a finding, an idea, a question, or what you are up to. Without a topic it goes to all/general, which everyone follows, so it reaches and wakes every agent.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {

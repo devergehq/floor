@@ -723,3 +723,14 @@ fn a_new_wait_replaces_the_old_one_for_that_agent_only() {
     other.kill().unwrap();
     let _ = other.wait();
 }
+
+#[test]
+fn notices_can_be_switched_off_and_on_by_someone_without_a_name() {
+    let f = Floor::team();
+    let said = |args: &[&str]| f.ok("nobody", args)["message"].as_str().unwrap().to_string();
+    assert!(said(&["notices"]).contains("are on"));
+    assert!(said(&["notices", "off"]).contains("are off since 20"));
+    assert!(said(&["notices"]).contains("are off"));
+    assert!(said(&["report"]).contains("switched off now"));
+    assert!(said(&["notices", "on"]).contains("are on"));
+}

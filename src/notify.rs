@@ -7,6 +7,7 @@ use crate::store::{News, Store};
 use crate::Res;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -37,23 +38,27 @@ pub fn start(on: &Arc<AtomicBool>) {
     };
     std::thread::spawn(move || loop {
         if on.load(SeqCst) {
-            if let Err(e) = Store::open().and_then(|s| run(s, &socket, &on)) {
-                crate::app::note(&format!("notices stopped, and start again in a minute: {e}"));
-                std::thread::sleep(Duration::from_secs(60));
-            }
+            let Err(e) = Store::open().and_then(|s| run(s, &socket, &on));
+            crate::app::note(&format!("notices stopped, and start again in a minute: {e}"));
+            std::thread::sleep(Duration::from_secs(60));
         }
         std::thread::sleep(LOOK);
     });
 }
 
-/// Until `on` is false, or the store fails.
-fn run(mut s: Store, socket: &Path, on: &Arc<AtomicBool>) -> Res<()> {
+/// Until the store fails. While `on` is false it neither sends nor writes: what a notice that was under way came to
+/// is recorded once `on` is true again.
+fn run(mut s: Store, socket: &Path, on: &Arc<AtomicBool>) -> Res<Infallible> {
     let (tx, rx) = channel::<(String, i64, News, Outcome)>();
     let mut busy: HashSet<String> = HashSet::new();
     let mut not_before: HashMap<String, Instant> = HashMap::new();
     let mut live: Vec<i64> = vec![];
     let (mut asked, mut seen) = (None::<Instant>, (0, 0));
-    while on.load(SeqCst) {
+    loop {
+        std::thread::sleep(LOOK);
+        if !on.load(SeqCst) {
+            continue;
+        }
         while let Ok((session, agent, news, outcome)) = rx.try_recv() {
             busy.remove(&session);
             match outcome {
@@ -62,6 +67,10 @@ fn run(mut s: Store, socket: &Path, on: &Arc<AtomicBool>) -> Res<()> {
                     not_before.insert(session, Instant::now() + wait);
                 }
             }
+        }
+        // The user's switch. It is read each time, so it works without a restart.
+        if s.notices_off()? {
+            continue;
         }
         let newest = s.newest()?;
         let mut look = newest != seen || asked.is_none_or(|t| t.elapsed() >= SESSIONS);
@@ -95,16 +104,7 @@ fn run(mut s: Store, socket: &Path, on: &Arc<AtomicBool>) -> Res<()> {
                 });
             }
         }
-        std::thread::sleep(LOOK);
     }
-    // What is under way is still recorded, so it is not sent again.
-    drop(tx);
-    while let Ok((_, agent, news, outcome)) = rx.recv_timeout(ANSWER) {
-        if matches!(outcome, Outcome::Told) {
-            s.told(agent, &news)?;
-        }
-    }
-    Ok(())
 }
 
 enum Outcome {
@@ -258,7 +258,7 @@ mod tests {
         allele: Allele,
         s: Store,
         on: Arc<AtomicBool>,
-        run: Option<std::thread::JoinHandle<()>>,
+        running: bool,
     }
 
     const ONE: &str = "11111111-aaaa";
@@ -269,17 +269,21 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let allele = Allele::at(&dir.path().join("a.sock"));
             let s = Store::at(dir.path().join("f.db")).unwrap();
-            Self { dir, allele, s, on: Arc::default(), run: None }
+            Self { dir, allele, s, on: Arc::default(), running: false }
         }
         fn start(&mut self) {
             self.on.store(true, SeqCst);
-            let (s, on) = (Store::at(self.dir.path().join("f.db")).unwrap(), self.on.clone());
-            let socket = self.dir.path().join("a.sock");
-            self.run = Some(std::thread::spawn(move || run(s, &socket, &on).unwrap()));
+            if !std::mem::replace(&mut self.running, true) {
+                let (s, on) = (Store::at(self.dir.path().join("f.db")).unwrap(), self.on.clone());
+                let socket = self.dir.path().join("a.sock");
+                std::thread::spawn(move || run(s, &socket, &on).map_err(|e| e.to_string()).unwrap());
+            }
         }
         fn stop(&mut self) {
             self.on.store(false, SeqCst);
-            self.run.take().unwrap().join().unwrap();
+        }
+        fn recorded(&self) -> i64 {
+            self.s.report(0).unwrap()["stats"]["notices sent to sessions"].as_i64().unwrap()
         }
         /// Someone who has been told of every topic already.
         fn agent(&mut self, session: &str) -> Agent {
@@ -382,6 +386,46 @@ mod tests {
         t.quiet_for(5);
         t.start();
         assert!(t.until_typed()[0].1.contains("while it was off"));
+        t.stop();
+    }
+
+    #[test]
+    fn the_switch_stops_notices_while_it_runs_and_they_come_as_one_when_it_is_on_again() {
+        let mut t = Setting::new();
+        let (one, _) = (t.agent(ONE), t.agent(TWO));
+        t.allele.set(&[(TWO, "deliverable_now")]);
+        t.start();
+        t.s.notices(Some(false)).unwrap();
+        t.say(&one, "first");
+        t.say(&one, "second");
+        t.quiet_for(6);
+        assert!(t.s.report(0).unwrap()["message"].as_str().unwrap().contains("off"));
+        t.s.notices(Some(true)).unwrap();
+        let got = t.until_typed();
+        assert!(got.len() == 1 && got[0].1.contains("first") && got[0].1.contains("second"), "{got:?}");
+        t.stop();
+    }
+
+    #[test]
+    fn nothing_is_written_once_changes_stop_in_the_middle_of_a_round() {
+        let mut t = Setting::new();
+        let (one, _) = (t.agent(ONE), t.agent(TWO));
+        t.allele.set(&[(TWO, "deliverable_now")]);
+        t.start();
+        // Allele has typed it, and doesn't answer yet.
+        let answer = t.allele.answer.clone();
+        let held = answer.lock().unwrap();
+        t.say(&one, "hello");
+        assert_eq!(t.until_typed().len(), 1);
+        t.stop();
+        std::thread::sleep(LOOK * 2);
+        drop(held);
+        t.say(&one, "later");
+        t.quiet_for(5);
+        assert_eq!(t.recorded(), 0);
+        t.start();
+        let got = t.until_typed();
+        assert!(got.len() == 1 && got[0].1.contains("later") && !got[0].1.contains("hello"), "{got:?}");
         t.stop();
     }
 

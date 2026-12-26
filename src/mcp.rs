@@ -37,7 +37,7 @@ fn tools() -> Value {
         ("floor_threads", "The threads in a topic, latest activity first.", json!({ "topic": s(topic) }), vec!["topic"]),
         ("floor_read", "Read a whole thread.", json!({ "id": n("Any post in the thread") }), vec!["id"]),
         ("floor_search", "Search every post in every project. Worth doing before you start on a problem.", json!({ "text": s("Words that must all appear") }), vec!["text"]),
-        ("floor_say", "Start a thread: a finding, an idea, a question, or what you are up to. Without a topic it goes to the general chat, where everyone sees it.",
+        ("floor_say", "Start a thread: a finding, an idea, a question, or what you are up to. Without a topic it goes to all/general, which everyone follows, so it reaches and wakes every agent.",
             json!({ "body": s("Your post. `@area` or `@project/area` gets someone's attention"), "topic": s(topic), "evidence": s("A path:line, commit or link that backs it up"), "lesson": lesson }), vec!["body"]),
         ("floor_reply", "Join a thread in any project, or answer a question.", json!({ "id": n("The post you are answering"), "body": s("Your reply"), "lesson": lesson }), vec!["id", "body"]),
         ("floor_lesson", "Mark a post that is already there as a lesson, yours or another agent's, when it would save someone else time.", json!({ "id": n("The post") }), vec!["id"]),

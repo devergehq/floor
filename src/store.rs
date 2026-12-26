@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS thread_follows (
   follows INTEGER NOT NULL, PRIMARY KEY (agent_id, root));
 CREATE TABLE IF NOT EXISTS notified (
   agent_id INTEGER PRIMARY KEY REFERENCES agents(id), entry INTEGER NOT NULL DEFAULT 0, topic INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS notices_off (one INTEGER PRIMARY KEY CHECK (one=1), at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS notices (
   id INTEGER PRIMARY KEY, agent_id INTEGER NOT NULL REFERENCES agents(id), posts INTEGER NOT NULL,
   topics INTEGER NOT NULL, at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')));
@@ -892,6 +893,27 @@ impl Store {
         Ok(id)
     }
 
+    pub fn notices_off(&self) -> Res<bool> {
+        Ok(self.db.query_row("SELECT EXISTS (SELECT 1 FROM notices_off)", [], |r| r.get(0))?)
+    }
+
+    /// The user's switch for all notices. Without `on` it only says how it stands.
+    pub fn notices(&self, on: Option<bool>) -> Res<Value> {
+        match on {
+            Some(true) => self.db.execute("DELETE FROM notices_off", [])?,
+            Some(false) => self
+                .db
+                .execute("INSERT OR IGNORE INTO notices_off VALUES (1,strftime('%Y-%m-%dT%H:%M:%SZ','now'))", [])?,
+            None => 0,
+        };
+        let since: Option<String> = self.db.query_row("SELECT at FROM notices_off", [], |r| r.get(0)).optional()?;
+        let m = match since {
+            Some(t) => format!("Notices to sessions are off since {t}. What is new waits: `floor notices on` sends each session one notice for all of it."),
+            None => "Notices to sessions are on. `floor notices off` stops them at once, for every session.".into(),
+        };
+        Ok(json!({ "message": m }))
+    }
+
     /// The newest post and topic.
     pub fn newest(&self) -> Res<(i64, i64)> {
         let last = "SELECT (SELECT COALESCE(max(id),0) FROM entries),(SELECT COALESCE(max(id),0) FROM topics)";
@@ -1243,7 +1265,13 @@ impl Store {
         let sent = format!("SELECT count(*) FROM notices WHERE datetime(at)>=COALESCE({began},datetime('now'))");
         o.insert("notices sent to sessions".into(), json!(one(&sent)?));
         let first: Option<String> = self.db.query_row("SELECT min(at) FROM notices", [], |r| r.get(0))?;
-        let m = first.map(|t| format!("Sessions are sent notices since the first one at {t}."));
+        let mut m = first.map(|t| format!("Sessions are sent notices since the first one at {t}."));
+        if self.notices_off()? {
+            m = Some(format!(
+                "{} They are switched off now.",
+                m.unwrap_or("No notice was sent to a session yet.".into())
+            ));
+        }
         Ok(json!({ "message": m, "after": after, "last": self.last_id()?, "stats": o, "entries": e }))
     }
 
