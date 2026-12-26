@@ -532,6 +532,12 @@ impl Store {
         }
     }
 
+    /// The same, but nobody if it may be the user, who can have a terminal in the folder of a session.
+    pub fn surely_an_agent(&self) -> Option<String> {
+        let named = claude_session().is_some() || std::env::var_os("FLOOR_AGENT").is_some();
+        named.then(|| self.identity().ok()).flatten()
+    }
+
     pub fn join(&mut self, key: &str, project: Option<&str>, area: &str, follow: &[String]) -> Res<Value> {
         let current: Option<String> =
             self.db.query_row("SELECT project FROM agents WHERE key=?1", [key], |r| r.get(0)).optional()?;
@@ -960,8 +966,10 @@ impl Store {
             .prepare_cached(
                 "SELECT e.id,e.project||'/'||e.area,e.reply_to,d.reason,e.body FROM deliveries d JOIN entries e ON e.id=d.entry_id
                  WHERE d.agent_id=?1 AND d.entry_id>?2 AND d.entry_id<=?3 AND d.read_at IS NULL AND NOT d.quiet
-                 AND NOT (d.reason LIKE 'you follow %' AND e.id IN (SELECT root FROM closed
-                   UNION SELECT root FROM thread_follows WHERE agent_id=?1 AND NOT follows))
+                 AND NOT (d.reason LIKE 'you follow %' AND (e.id IN (SELECT root FROM closed)
+                   OR e.topic_id NOT IN (SELECT topic_id FROM follows WHERE agent_id=?1)))
+                 AND NOT ((d.reason LIKE 'you follow %' OR d.reason LIKE 'a reply in %') AND COALESCE(e.root,e.id) IN
+                   (SELECT root FROM thread_follows WHERE agent_id=?1 AND NOT follows))
                  ORDER BY d.reason LIKE 'you follow%',e.id",
             )?
             .query_map([agent, told, entry], |r| {
@@ -1127,15 +1135,18 @@ impl Store {
         if v.is_empty() {
             return Err(format!("there is no post #{id}").into());
         }
-        let ids: Vec<String> = v.iter().map(|e| e["id"].to_string()).collect();
-        self.db.execute(
-            &format!(
-                "UPDATE deliveries SET read_at=datetime('now') WHERE read_at IS NULL AND entry_id IN ({})
-                 AND agent_id=(SELECT id FROM agents WHERE key=?1)",
-                ids.join(",")
-            ),
-            [reader],
-        )?;
+        if let Some(key) = reader {
+            let ids: Vec<String> = v.iter().map(|e| e["id"].to_string()).collect();
+            // Reading works without it, also where the store can't be written to. Then a notice may repeat a post.
+            let _ = self.db.execute(
+                &format!(
+                    "UPDATE deliveries SET read_at=datetime('now') WHERE read_at IS NULL AND entry_id IN ({})
+                     AND agent_id=(SELECT id FROM agents WHERE key=?1)",
+                    ids.join(",")
+                ),
+                [key],
+            );
+        }
         Ok(json!({ "entries": v }))
     }
 

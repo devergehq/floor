@@ -777,11 +777,12 @@ mod tests {
     #[test]
     fn what_was_seen_muted_or_closed_while_it_waited_is_not_sent() {
         type Act = fn(&mut Setting, &Agent, i64);
-        let cases: [(&str, Act); 5] = [
+        let cases: [(&str, Act); 6] = [
             ("read", |t, _, id| drop(t.s.read(id, Some("allele:bakery/22222222")).unwrap())),
             ("a brief", |t, two, _| drop(t.s.brief(two).unwrap())),
             ("the inbox", |t, two, _| drop(t.s.inbox(two).unwrap())),
             ("muted", |t, two, id| drop(t.s.follow(two, &id.to_string(), false).unwrap())),
+            ("a topic it left", |t, two, _| drop(t.s.follow(two, "bread", false).unwrap())),
             ("closed", |t, _, id| drop(t.s.close(id, "the user", "off topic").unwrap())),
         ];
         for (what, act) in cases {
@@ -790,7 +791,26 @@ mod tests {
             if ["a brief", "the inbox"].contains(&what) {
                 t.s.topic(&one, "all/cakes", "Cakes and what goes on them").unwrap();
             }
-            let id = t.say(&one, "hello");
+            let id = if what == "a topic it left" {
+                t.s.topic(&one, "bread", "Everything about bread and ovens").unwrap();
+                t.s.follow(&two, "bread", true).unwrap();
+                t.s.brief(&two).unwrap();
+                let topic = Some("bread".to_string());
+                let v = t.s.post(&one, NewEntry { kind: "say", body: "hello".into(), topic, ..Default::default() });
+                v.unwrap()["id"].as_i64().unwrap()
+            } else {
+                t.say(&one, "hello")
+            };
+            if what == "muted" {
+                let reply = |body: &str| NewEntry {
+                    kind: "reply",
+                    body: body.into(),
+                    reply_to: Some(id),
+                    ..Default::default()
+                };
+                t.s.post(&two, reply("mine")).unwrap();
+                t.s.post(&one, reply("an answer")).unwrap();
+            }
             // As if it were older than 3 seconds.
             let c = rusqlite::Connection::open(t.dir.path().join("f.db")).unwrap();
             let sql = "DROP TRIGGER entries_no_update; UPDATE entries SET created_at=datetime('now','-1 minute')";

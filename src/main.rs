@@ -253,7 +253,7 @@ fn run(cli: Cli, lock: Option<&Lock>) -> Res<()> {
         Cmd::Thaw { project } => return show(j, s.freeze(project.as_deref(), false)?),
         Cmd::Notices { turn } => return show(j, s.notices(turn.as_deref().map(|t| t == "on"))?),
         Cmd::Who { project } => return show(j, s.who(project.as_deref())?),
-        Cmd::Read { id } => return show(j, s.read(*id, s.identity().ok().as_deref())?),
+        Cmd::Read { id } => return show(j, s.read(*id, s.surely_an_agent().as_deref())?),
         Cmd::Search { text } => return show(j, s.search(text)?),
         Cmd::Report { wait_for: Some(e), after, .. } => return show(j, next_report(s, e, *after, lock)?),
         Cmd::Report { since, after, .. } => {

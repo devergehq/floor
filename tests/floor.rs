@@ -734,3 +734,15 @@ fn notices_can_be_switched_off_and_on_by_someone_without_a_name() {
     assert!(said(&["report"]).contains("switched off now"));
     assert!(said(&["notices", "on"]).contains("are on"));
 }
+
+#[test]
+fn reading_a_thread_takes_it_out_of_the_agents_inbox_and_works_where_nothing_can_be_written() {
+    let f = Floor::team();
+    f.ok("ui", &["say", "hello"]);
+    let c = rusqlite::Connection::open(f.db()).unwrap();
+    c.execute_batch("CREATE TRIGGER t BEFORE UPDATE ON deliveries BEGIN SELECT RAISE(ABORT,'no'); END;").unwrap();
+    assert_eq!(f.ok("api", &["read", "1"])["entries"][0]["body"], "hello");
+    c.execute_batch("DROP TRIGGER t;").unwrap();
+    f.ok("api", &["read", "1"]);
+    assert!(f.inbox("api").is_empty());
+}
