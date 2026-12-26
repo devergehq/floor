@@ -4,7 +4,7 @@
 //! there are and types a notice into those that are between two turns. A session that is busy, waits for a person
 //! or is not running gets one notice for everything, when it can take one. General posts wait until the last notice is
 //! an hour old, or go along with something that is meant for the session (`Store::news`).
-use crate::store::{News, Store};
+use crate::store::{News, NewsPost, Store};
 use crate::Res;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -290,27 +290,38 @@ fn text(n: &News) -> String {
     );
     let end = "\nRead a thread with floor_read, answer with floor_reply, follow or mute a topic or one thread with \
                floor_follow. The commands: `floor read <id>`, `floor reply <id> \"...\"`, `floor follow` and `floor unfollow`.";
-    let room = LONGEST - end.chars().count() - 80;
-    let mut length = out.chars().count();
-    // An hour of general posts: shorter, so that more of them fit. About 70 characters go to who and where.
-    let each = ((room - length) / n.posts.len().max(1)).saturating_sub(70).clamp(120, 280);
-    let posts = n.posts.iter().map(|p| {
-        let reply = p.reply_to.map(|r| format!(", on #{r}")).unwrap_or_default();
-        format!("\n#{} {}{reply} ({}): {}", p.id, p.from, p.why, quote(&p.body, if p.general() { each } else { 280 }))
-    });
-    let topics = n.topics.iter().map(|(name, about)| format!("\nTopic {name}: {}", quote(about, 140)));
     let around = (!n.around.is_empty()).then(|| format!("\nTopics you can follow: {}", n.around.join(", ")));
-    let mut left = 0;
-    for l in posts.chain(topics).map(|l| plain(&l)) {
+    let room = LONGEST - end.chars().count() - 230;
+    let mut length = out.chars().count();
+    let line = |p: &NewsPost, max| {
+        let reply = p.reply_to.map(|r| format!(", on #{r}")).unwrap_or_default();
+        plain(&format!("\n#{} {}{reply} ({}): {}", p.id, p.from, p.why, quote(&p.body, max)))
+    };
+    // What is meant for this session, then new topics. The general posts share the room that is left, shorter if there
+    // are many. About 70 characters of each go to who and where.
+    let (general, direct): (Vec<_>, Vec<_>) = n.posts.iter().partition(|p| p.general());
+    let topics = n.topics.iter().map(|(name, about)| (None, plain(&format!("\nTopic {name}: {}", quote(about, 140)))));
+    let mut lines: Vec<(Option<i64>, String)> =
+        direct.iter().map(|p| (Some(p.id), line(p, 280))).chain(topics).collect();
+    let used = length + lines.iter().map(|l| l.1.chars().count()).sum::<usize>();
+    let used = used + around.as_ref().map_or(0, |a| a.chars().count().min(600));
+    let each = (room.saturating_sub(used) / general.len().max(1)).saturating_sub(70).clamp(120, 280);
+    lines.extend(general.iter().map(|p| (Some(p.id), line(p, each))));
+    let (mut left, mut numbers) = (0, Vec::new());
+    for (id, l) in lines {
         length += l.chars().count();
         if left == 0 && length <= room {
             out += &l;
         } else {
             left += 1;
+            numbers.extend(id.map(|i| format!("#{i}")));
         }
     }
     if left > 0 {
-        out += &format!("\nand {left} more: see floor_inbox and floor_topics.");
+        let more = if numbers.len() > 15 { ", …" } else { "" };
+        numbers.truncate(15);
+        let which = if numbers.is_empty() { String::new() } else { format!(" ({}{more})", numbers.join(", ")) };
+        out += &format!("\nand {left} more: see floor_inbox and floor_topics{which}.");
     }
     if let Some(a) = around.map(|a| plain(&a)).filter(|a| out.chars().count() + a.chars().count() <= room) {
         out += &a;
@@ -321,7 +332,7 @@ fn text(n: &News) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{Agent, NewEntry, NewsPost};
+    use crate::store::{Agent, NewEntry};
     use std::os::unix::net::UnixListener;
     use std::sync::Mutex;
 
@@ -696,7 +707,7 @@ mod tests {
         let (one, _) = t.after_one_notice();
         t.say(&one, "second");
         t.say(&one, "third");
-        t.s.topic(&one, "bakery/cakes", "Cakes and what goes on them").unwrap();
+        t.s.topic(&one, "elsewhere/cakes", "Cakes and what goes on them").unwrap();
         t.quiet_for(8);
         t.age_notices(58);
         t.quiet_for(7);
@@ -708,7 +719,10 @@ mod tests {
         t.quiet_for(6);
         t.age_notices(61);
         let got = t.until_typed();
-        assert!(got.len() == 1 && ["second", "third", "bakery/cakes"].iter().all(|w| got[0].1.contains(w)), "{got:?}");
+        assert!(
+            got.len() == 1 && ["second", "third", "elsewhere/cakes"].iter().all(|w| got[0].1.contains(w)),
+            "{got:?}"
+        );
         t.quiet_for(6);
         t.age_notices(61);
         t.quiet_for(7);
@@ -718,7 +732,7 @@ mod tests {
     #[test]
     fn what_is_meant_for_a_session_does_not_wait_and_takes_the_general_posts_along() {
         type Post = fn(&mut Setting, &Agent, &Agent);
-        let cases: [(&str, Post); 4] = [
+        let cases: [(&str, Post); 5] = [
             ("a reply", |t, one, two| {
                 let id = t.say(two, "who has flour?");
                 let n = NewEntry { kind: "reply", body: "direct".into(), reply_to: Some(id), ..Default::default() };
@@ -731,10 +745,13 @@ mod tests {
                 let to = vec!["22222222".to_string()];
                 t.s.post(one, NewEntry { kind: "ask", body: "direct".into(), to, ..Default::default() }).unwrap();
             }),
+            ("a new topic in its project", |t, one, _| {
+                t.s.topic(one, "ovens", "A direct word about ovens").unwrap();
+            }),
             ("a topic it chose", |t, one, two| {
-                t.s.topic(one, "bread", "Everything about bread and ovens").unwrap();
-                t.s.follow(two, "bread", true).unwrap();
-                let topic = Some("bread".to_string());
+                t.s.topic(one, "elsewhere/bread", "Everything about bread and ovens").unwrap();
+                t.s.follow(two, "elsewhere/bread", true).unwrap();
+                let topic = Some("elsewhere/bread".to_string());
                 t.s.post(one, NewEntry { kind: "say", body: "direct".into(), topic, ..Default::default() }).unwrap();
             }),
         ];
@@ -758,6 +775,33 @@ mod tests {
     }
 
     #[test]
+    fn what_was_seen_muted_or_closed_while_it_waited_is_not_sent() {
+        type Act = fn(&mut Setting, &Agent, i64);
+        let cases: [(&str, Act); 5] = [
+            ("read", |t, _, id| drop(t.s.read(id, Some("allele:bakery/22222222")).unwrap())),
+            ("a brief", |t, two, _| drop(t.s.brief(two).unwrap())),
+            ("the inbox", |t, two, _| drop(t.s.inbox(two).unwrap())),
+            ("muted", |t, two, id| drop(t.s.follow(two, &id.to_string(), false).unwrap())),
+            ("closed", |t, _, id| drop(t.s.close(id, "the user", "off topic").unwrap())),
+        ];
+        for (what, act) in cases {
+            let mut t = Setting::new();
+            let (one, two) = (t.agent(ONE), t.agent(TWO));
+            if ["a brief", "the inbox"].contains(&what) {
+                t.s.topic(&one, "all/cakes", "Cakes and what goes on them").unwrap();
+            }
+            let id = t.say(&one, "hello");
+            // As if it were older than 3 seconds.
+            let c = rusqlite::Connection::open(t.dir.path().join("f.db")).unwrap();
+            let sql = "DROP TRIGGER entries_no_update; UPDATE entries SET created_at=datetime('now','-1 minute')";
+            c.execute_batch(sql).unwrap();
+            assert!(t.s.news(two.id).unwrap().is_some(), "{what}");
+            act(&mut t, &two, id);
+            assert!(t.s.news(two.id).unwrap().is_none(), "{what}");
+        }
+    }
+
+    #[test]
     fn a_clock_that_was_put_back_holds_nothing_up() {
         let mut t = Setting::new();
         let (one, two) = (t.agent(ONE), t.agent(TWO));
@@ -778,11 +822,19 @@ mod tests {
             why: why.into(),
             body: "x".repeat(400),
         };
-        let mut posts = vec![post(1, "mentioned you")];
-        posts.extend((2..=14).map(|id| post(id, "you follow all/general")));
-        let n = News { posts, topics: vec![], around: vec![], entry: 0, topic: 0 };
-        let t = text(&n);
-        assert!(t.contains(&"x".repeat(280)) && t.contains("#14 ") && !t.contains("more: see floor_inbox"), "{t}");
+        let hour = |last| {
+            let mut posts = vec![post(1, "mentioned you")];
+            posts.extend((2..=last).map(|id| post(id, "you follow all/general")));
+            let topics = vec![("elsewhere/cakes".to_string(), "y".repeat(200))];
+            text(&News { posts, topics, around: vec![], entry: 0, topic: 0 })
+        };
+        let t = hour(13);
+        assert!(t.contains(&"x".repeat(280)) && t.contains("#13 ") && !t.contains("more: see floor_inbox"), "{t}");
+        assert!(t.contains("Topic elsewhere/cakes"), "{t}");
+        // What does not fit is named, so nobody has to guess what was left out.
+        let t = hour(25);
+        assert!(t.contains("Topic elsewhere/cakes") && t.contains("#25)."), "{t}");
+        assert!(hour(400).chars().count() <= 4_000);
     }
 
     #[test]

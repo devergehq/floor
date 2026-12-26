@@ -134,7 +134,7 @@ fn call(s: &mut Store, name: &str, a: &Value) -> Res<String> {
         "floor_topic_start" => s.topic(&me, &need("name")?, &need("about")?)?,
         "floor_follow" => s.follow(&me, &need("topic")?, a["stop"] != true)?,
         "floor_threads" => s.threads(&me, &need("topic")?)?,
-        "floor_read" => s.read(id()?)?,
+        "floor_read" => s.read(id()?, Some(&key))?,
         "floor_search" => s.search(&need("text")?)?,
         "floor_say" => s.post(
             &me,

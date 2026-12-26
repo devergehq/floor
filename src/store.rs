@@ -942,8 +942,8 @@ impl Store {
     /// What this agent has neither read nor been told of. A post must be 3 seconds old: someone who waits with
     /// `floor inbox --wait` reads it before that, and is not told twice.
     ///
-    /// General posts and new topics alone are no news until the last notice is an hour old. Whatever is sent carries
-    /// all that waits.
+    /// General posts, and new topics of other projects, are no news on their own until the last notice is an hour old.
+    /// Whatever is sent carries all that waits, but not what was read, muted or closed in the meantime.
     pub fn news(&self, agent: i64) -> Res<Option<News>> {
         let (told, told_topic): (i64, i64) = self
             .db
@@ -960,6 +960,8 @@ impl Store {
             .prepare_cached(
                 "SELECT e.id,e.project||'/'||e.area,e.reply_to,d.reason,e.body FROM deliveries d JOIN entries e ON e.id=d.entry_id
                  WHERE d.agent_id=?1 AND d.entry_id>?2 AND d.entry_id<=?3 AND d.read_at IS NULL AND NOT d.quiet
+                 AND NOT (d.reason LIKE 'you follow %' AND e.id IN (SELECT root FROM closed
+                   UNION SELECT root FROM thread_follows WHERE agent_id=?1 AND NOT follows))
                  ORDER BY d.reason LIKE 'you follow%',e.id",
             )?
             .query_map([agent, told, entry], |r| {
@@ -971,7 +973,9 @@ impl Store {
             .db
             .prepare_cached(
                 "SELECT name,about FROM topics WHERE id>?2 AND id<=?3
-                 AND created_by<>(SELECT project||'/'||area FROM agents WHERE id=?1) ORDER BY id",
+                 AND created_by<>(SELECT project||'/'||area FROM agents WHERE id=?1)
+                 AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.id=?1 AND topics.id<=a.topics_seen
+                   AND substr(name,1,instr(name,'/')-1) IN ('all',a.project)) ORDER BY id",
             )?
             .query_map([agent, told_topic, topic], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
@@ -981,7 +985,10 @@ impl Store {
         // A notice from the future, after the clock was put back, holds nothing up.
         let lately = "SELECT EXISTS (SELECT 1 FROM notices WHERE agent_id=?1 AND datetime(at)>datetime('now','-1 hour')
                       AND datetime(at)<=datetime('now'))";
-        if posts.iter().all(NewsPost::general) && self.db.query_row(lately, [agent], |r| r.get(0))? {
+        let project: String = self.db.query_row("SELECT project FROM agents WHERE id=?1", [agent], |r| r.get(0))?;
+        let near = |t: &(String, String)| t.0.split_once('/').is_some_and(|(p, _)| p == project);
+        let can_wait = posts.iter().all(NewsPost::general) && !topics.iter().any(near);
+        if can_wait && self.db.query_row(lately, [agent], |r| r.get(0))? {
             return Ok(None);
         }
         let around: Vec<String> = self
@@ -1068,17 +1075,22 @@ impl Store {
         Ok(json!({ "message": m, "entries": entries, "new_topics": new }))
     }
 
+    /// What a brief shows needs no notice any more. It stays in the inbox.
     pub fn brief(&mut self, me: &Agent) -> Res<Value> {
+        const SHOWN: usize = 30;
+        let (newest, _) = self.newest()?;
         let needs = self.rows(
             &format!(
                 "SELECT {COLS},d.reason FROM deliveries d JOIN entries e ON e.id=d.entry_id WHERE d.agent_id=?1 AND (
                    (d.read_at IS NULL AND d.quiet=0) OR (e.kind='change' AND d.acked_at IS NULL)
                    OR (e.kind='ask' AND d.reason='asked' AND NOT EXISTS (
-                     SELECT 1 FROM entries r WHERE r.root=e.id AND r.agent_id=?1))) ORDER BY e.id LIMIT 30"
+                     SELECT 1 FROM entries r WHERE r.root=e.id AND r.agent_id=?1))) ORDER BY e.id LIMIT {SHOWN}"
             ),
             [me.id],
             delivered,
         )?;
+        // It is in order, so if it is full, what comes after the last one was not shown.
+        let shown = if needs.len() < SHOWN { newest } else { needs[SHOWN - 1]["id"].as_i64().unwrap_or(0) };
         let threads = self.rows(
             &format!(
                 "SELECT {COLS} FROM entries e WHERE e.kind='say' AND (e.topic_id IN (SELECT topic_id FROM follows WHERE agent_id=?1)
@@ -1090,9 +1102,9 @@ impl Store {
         let topics = self.topics(me, None, false)?;
         new_topics(&self.db, me)?;
         self.db.execute(
-            "INSERT INTO notified (agent_id,topic) SELECT ?1,COALESCE(max(id),0) FROM topics WHERE true
-             ON CONFLICT(agent_id) DO UPDATE SET topic=excluded.topic",
-            [me.id],
+            "INSERT INTO notified (agent_id,entry,topic) SELECT ?1,?2,COALESCE(max(id),0) FROM topics WHERE true
+             ON CONFLICT(agent_id) DO UPDATE SET entry=max(entry,excluded.entry), topic=excluded.topic",
+            [me.id, shown],
         )?;
         let mut m = format!("You are {}/{}.", me.project, me.area);
         if me.new {
@@ -1105,7 +1117,8 @@ impl Store {
             "needs_you": needs, "topics": topics["topics"], "threads": threads }))
     }
 
-    pub fn read(&self, id: i64) -> Res<Value> {
+    /// `reader` is the key of whoever reads it. If that is an agent, it needs no notice of the thread any more.
+    pub fn read(&self, id: i64, reader: Option<&str>) -> Res<Value> {
         let v = self.rows(
             &format!("SELECT {COLS} FROM entries e WHERE COALESCE(e.root,e.id)=(SELECT COALESCE(root,id) FROM entries WHERE id=?1) ORDER BY e.id"),
             [id],
@@ -1114,6 +1127,15 @@ impl Store {
         if v.is_empty() {
             return Err(format!("there is no post #{id}").into());
         }
+        let ids: Vec<String> = v.iter().map(|e| e["id"].to_string()).collect();
+        self.db.execute(
+            &format!(
+                "UPDATE deliveries SET read_at=datetime('now') WHERE read_at IS NULL AND entry_id IN ({})
+                 AND agent_id=(SELECT id FROM agents WHERE key=?1)",
+                ids.join(",")
+            ),
+            [reader],
+        )?;
         Ok(json!({ "entries": v }))
     }
 
