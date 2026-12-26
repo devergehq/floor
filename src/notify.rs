@@ -25,6 +25,9 @@ const REFUSED: Duration = Duration::from_secs(300);
 const ANSWER: Duration = Duration::from_secs(45);
 /// Allele takes 4,000 characters.
 const LONGEST: usize = 3_800;
+/// What the log says while the Allele that runs is too old.
+const UNCHECKED: &str = "none are sent, because this Allele doesn't look for text you have typed and not sent. \
+    They wait until Allele is updated";
 
 /// Whether anything may be sent or written now. Each of both is done while the gate is held open, so once `set`
 /// has closed it, nothing follows.
@@ -148,7 +151,9 @@ impl Notifier {
             return Ok(());
         }
         // Allele may be closed. Then everything waits in the store.
-        let sessions = sessions(&self.socket).unwrap_or_default();
+        let answer = sessions(&self.socket);
+        let unchecked = answer.as_ref().is_err_and(|e| e.to_string() == UNCHECKED);
+        let sessions = answer.unwrap_or_default();
         // That can take long, so both may have changed.
         let open = look(&gate);
         if !*open || self.s.notices_off()? {
@@ -157,6 +162,9 @@ impl Notifier {
         self.asked = Some(Instant::now());
         self.seen = newest;
         self.live.clear();
+        if unchecked {
+            return Err(UNCHECKED.into());
+        }
         for x in sessions {
             let (Some(id), Some(project)) = (x["session_id"].as_str(), x["project"].as_str()) else { continue };
             let input = x["input"].as_str().unwrap_or("");
@@ -235,6 +243,10 @@ impl Line {
         let hello = line.hear()?;
         if hello["result"] != "hello" {
             return Err(format!("Allele refused: {hello}").into());
+        }
+        // Without this check a notice would be sent together with what the user has typed and not sent.
+        if !hello["prompt_guards"].as_array().is_some_and(|g| g.iter().any(|x| x == "unsent_text")) {
+            return Err(UNCHECKED.into());
         }
         Ok(line)
     }
@@ -320,6 +332,8 @@ mod tests {
         came: Arc<Mutex<Vec<String>>>,
         hold: Arc<Mutex<()>>,
         held: Arc<Mutex<&'static str>>,
+        /// An Allele from before the check for unsent text.
+        old: Arc<Mutex<bool>>,
     }
 
     impl Allele {
@@ -351,7 +365,10 @@ mod tests {
                 drop(self.hold.lock().unwrap());
             }
             match v["op"].as_str().unwrap() {
-                "hello" => json!({ "result": "hello", "granted": v["capabilities"] }),
+                "hello" if *self.old.lock().unwrap() => json!({ "result": "hello", "granted": v["capabilities"] }),
+                "hello" => {
+                    json!({ "result": "hello", "granted": v["capabilities"], "prompt_guards": ["unsent_text"] })
+                }
                 "sessions_list" => {
                     let l: Vec<_> = self
                         .sessions
@@ -479,6 +496,33 @@ mod tests {
                 s.spawn(move || one_state(state));
             }
         });
+    }
+
+    #[test]
+    fn an_allele_that_does_not_look_for_unsent_text_is_sent_nothing_until_it_is_updated() {
+        let mut t = Setting::new();
+        let one = t.agent(ONE);
+        t.agent(TWO);
+        t.allele.set(&[(ONE, "deliverable_now"), (TWO, "deliverable_now")]);
+        *t.allele.old.lock().unwrap() = true;
+        t.start();
+        t.say(&one, "kept");
+        t.quiet_for(4);
+        // It was asked who it is, and nothing more.
+        assert!(t.allele.came("hello observe") > 0);
+        assert_eq!((t.allele.came("sessions_list"), t.allele.came("hello prompt"), t.recorded()), (0, 0, 0));
+        *t.allele.old.lock().unwrap() = false;
+        let got = t.until_typed();
+        assert!(got.len() == 1 && got[0].0 == TWO && got[0].1.contains("kept"), "{got:?}");
+    }
+
+    #[test]
+    fn an_allele_that_is_replaced_by_an_old_one_in_between_is_sent_nothing() {
+        let t = Setting::new();
+        *t.allele.old.lock().unwrap() = true;
+        let outcome = tell(&t.dir.path().join("a.sock"), ONE, "a notice", |send| send());
+        assert!(matches!(outcome, Outcome::Later(_)));
+        assert_eq!(t.allele.typed(), []);
     }
 
     #[test]
