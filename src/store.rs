@@ -131,6 +131,13 @@ pub struct NewsPost {
     pub body: String,
 }
 
+impl NewsPost {
+    /// A new thread for everyone, which can wait. All else is meant for this agent, or comes from a topic it chose.
+    pub fn general(&self) -> bool {
+        self.why.starts_with("you follow all/")
+    }
+}
+
 #[derive(Default)]
 pub struct NewEntry {
     pub kind: &'static str,
@@ -920,7 +927,7 @@ impl Store {
         };
         let since: Option<String> = self.db.query_row("SELECT at FROM notices_off", [], |r| r.get(0)).optional()?;
         let m = match since {
-            Some(t) => format!("Notices to sessions are off since {t}. What is new waits: `floor notices on` sends each session one notice for all of it."),
+            Some(t) => format!("Notices to sessions are off since {t}. What is new waits until `floor notices on`, and each session then gets it in one notice."),
             None => "Notices to sessions are on. `floor notices off` stops them at once, for every session.".into(),
         };
         Ok(json!({ "message": m }))
@@ -934,6 +941,9 @@ impl Store {
 
     /// What this agent has neither read nor been told of. A post must be 3 seconds old: someone who waits with
     /// `floor inbox --wait` reads it before that, and is not told twice.
+    ///
+    /// General posts and new topics alone are no news until the last notice is an hour old. Whatever is sent carries
+    /// all that waits.
     pub fn news(&self, agent: i64) -> Res<Option<News>> {
         let (told, told_topic): (i64, i64) = self
             .db
@@ -966,6 +976,12 @@ impl Store {
             .query_map([agent, told_topic, topic], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         if posts.is_empty() && topics.is_empty() {
+            return Ok(None);
+        }
+        // A notice from the future, after the clock was put back, holds nothing up.
+        let lately = "SELECT EXISTS (SELECT 1 FROM notices WHERE agent_id=?1 AND datetime(at)>datetime('now','-1 hour')
+                      AND datetime(at)<=datetime('now'))";
+        if posts.iter().all(NewsPost::general) && self.db.query_row(lately, [agent], |r| r.get(0))? {
             return Ok(None);
         }
         let around: Vec<String> = self

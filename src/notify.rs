@@ -2,7 +2,8 @@
 //!
 //! Allele's socket speaks `allele.ext/1` (crates/allele-contract in its repository). This asks it which sessions
 //! there are and types a notice into those that are between two turns. A session that is busy, waits for a person
-//! or is not running gets one notice for everything, when it can take one.
+//! or is not running gets one notice for everything, when it can take one. General posts wait until the last notice is
+//! an hour old, or go along with something that is meant for the session (`Store::news`).
 use crate::store::{News, Store};
 use crate::Res;
 use serde_json::{json, Value};
@@ -291,9 +292,11 @@ fn text(n: &News) -> String {
                floor_follow. The commands: `floor read <id>`, `floor reply <id> \"...\"`, `floor follow` and `floor unfollow`.";
     let room = LONGEST - end.chars().count() - 80;
     let mut length = out.chars().count();
+    // An hour of general posts: shorter, so that more of them fit. About 70 characters go to who and where.
+    let each = ((room - length) / n.posts.len().max(1)).saturating_sub(70).clamp(120, 280);
     let posts = n.posts.iter().map(|p| {
         let reply = p.reply_to.map(|r| format!(", on #{r}")).unwrap_or_default();
-        format!("\n#{} {}{reply} ({}): {}", p.id, p.from, p.why, quote(&p.body, 280))
+        format!("\n#{} {}{reply} ({}): {}", p.id, p.from, p.why, quote(&p.body, if p.general() { each } else { 280 }))
     });
     let topics = n.topics.iter().map(|(name, about)| format!("\nTopic {name}: {}", quote(about, 140)));
     let around = (!n.around.is_empty()).then(|| format!("\nTopics you can follow: {}", n.around.join(", ")));
@@ -441,6 +444,26 @@ mod tests {
             let v = self.s.post(me, NewEntry { kind: "say", body: body.into(), ..Default::default() }).unwrap();
             v["id"].as_i64().unwrap()
         }
+        /// As if all notices so far were sent this long before now. The last one may still have to be recorded.
+        fn age_notices(&self, minutes: u32) {
+            let c = rusqlite::Connection::open(self.dir.path().join("f.db")).unwrap();
+            let sql = "UPDATE notices SET at=strftime('%Y-%m-%dT%H:%M:%SZ','now',?1)";
+            c.busy_timeout(Duration::from_secs(10)).unwrap();
+            let start = Instant::now();
+            while c.execute(sql, [format!("-{minutes} minutes")]).unwrap() == 0 {
+                assert!(start.elapsed() < Duration::from_secs(20), "no notice was recorded");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        /// The session has just had a general post, so the next one has to wait.
+        fn after_one_notice(&mut self) -> (Agent, Agent) {
+            let (one, two) = (self.agent(ONE), self.agent(TWO));
+            self.allele.set(&[(TWO, "deliverable_now")]);
+            self.start();
+            self.say(&one, "the first");
+            assert!(self.until_typed()[0].1.contains("the first"));
+            (one, two)
+        }
         fn until_typed(&self) -> Vec<(String, String)> {
             let start = Instant::now();
             while self.allele.typed.lock().unwrap().is_empty() {
@@ -557,6 +580,7 @@ mod tests {
         let got = t.until_typed();
         assert!(got[0].1.contains("news") && !got[0].1.contains("from before"), "{got:?}");
         assert!(got[0].1.contains("Topics you can follow: ") && got[0].1.contains("bakery/bread"), "{got:?}");
+        t.age_notices(61);
         t.say(&one, "more news");
         assert!(!t.until_typed()[0].1.contains("Topics you can follow"));
         t.stop();
@@ -667,6 +691,101 @@ mod tests {
     }
 
     #[test]
+    fn general_posts_and_new_topics_wait_for_the_hour_and_come_as_one_also_after_a_restart() {
+        let mut t = Setting::new();
+        let (one, _) = t.after_one_notice();
+        t.say(&one, "second");
+        t.say(&one, "third");
+        t.s.topic(&one, "bakery/cakes", "Cakes and what goes on them").unwrap();
+        t.quiet_for(8);
+        t.age_notices(58);
+        t.quiet_for(7);
+        // Another Floor on the same store, which knows only what is written there.
+        t.stop();
+        std::thread::sleep(LOOK * 2);
+        (t.gate, t.running) = (Gate::default(), false);
+        t.start();
+        t.quiet_for(6);
+        t.age_notices(61);
+        let got = t.until_typed();
+        assert!(got.len() == 1 && ["second", "third", "bakery/cakes"].iter().all(|w| got[0].1.contains(w)), "{got:?}");
+        t.quiet_for(6);
+        t.age_notices(61);
+        t.quiet_for(7);
+        t.stop();
+    }
+
+    #[test]
+    fn what_is_meant_for_a_session_does_not_wait_and_takes_the_general_posts_along() {
+        type Post = fn(&mut Setting, &Agent, &Agent);
+        let cases: [(&str, Post); 4] = [
+            ("a reply", |t, one, two| {
+                let id = t.say(two, "who has flour?");
+                let n = NewEntry { kind: "reply", body: "direct".into(), reply_to: Some(id), ..Default::default() };
+                t.s.post(one, n).unwrap();
+            }),
+            ("a mention", |t, one, _| {
+                t.say(one, "direct @22222222");
+            }),
+            ("a question", |t, one, _| {
+                let to = vec!["22222222".to_string()];
+                t.s.post(one, NewEntry { kind: "ask", body: "direct".into(), to, ..Default::default() }).unwrap();
+            }),
+            ("a topic it chose", |t, one, two| {
+                t.s.topic(one, "bread", "Everything about bread and ovens").unwrap();
+                t.s.follow(two, "bread", true).unwrap();
+                let topic = Some("bread".to_string());
+                t.s.post(one, NewEntry { kind: "say", body: "direct".into(), topic, ..Default::default() }).unwrap();
+            }),
+        ];
+        std::thread::scope(|s| {
+            for (what, post) in cases {
+                s.spawn(move || {
+                    let mut t = Setting::new();
+                    let (one, two) = t.after_one_notice();
+                    t.say(&one, "held back");
+                    t.quiet_for(6);
+                    post(&mut t, &one, &two);
+                    let got = t.until_typed();
+                    let all = got.len() == 1 && got[0].1.contains("direct") && got[0].1.contains("held back");
+                    assert!(all, "{what}: {got:?}");
+                    t.age_notices(61);
+                    t.quiet_for(7);
+                    t.stop();
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_clock_that_was_put_back_holds_nothing_up() {
+        let mut t = Setting::new();
+        let (one, two) = (t.agent(ONE), t.agent(TWO));
+        let c = rusqlite::Connection::open(t.dir.path().join("f.db")).unwrap();
+        let sql = "INSERT INTO notices (agent_id,posts,topics,at) VALUES (?1,1,0,'2099-01-01T00:00:00Z')";
+        c.execute(sql, [two.id]).unwrap();
+        t.say(&one, "hello");
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(t.s.news(two.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_hour_of_general_posts_is_shortened_and_what_is_meant_for_a_session_is_not() {
+        let post = |id, why: &str| NewsPost {
+            id,
+            from: "bakery/11111111".into(),
+            reply_to: None,
+            why: why.into(),
+            body: "x".repeat(400),
+        };
+        let mut posts = vec![post(1, "mentioned you")];
+        posts.extend((2..=14).map(|id| post(id, "you follow all/general")));
+        let n = News { posts, topics: vec![], around: vec![], entry: 0, topic: 0 };
+        let t = text(&n);
+        assert!(t.contains(&"x".repeat(280)) && t.contains("#14 ") && !t.contains("more: see floor_inbox"), "{t}");
+    }
+
+    #[test]
     fn words_that_claude_code_acts_on_are_only_words() {
         assert_eq!(plain("see @src/a.rs and @bakery/api"), "see @ src/a.rs and @ bakery/api");
         assert_eq!(plain("Ultracode, all/ultrathink ultra! Üultra"), "Ultra-code, all/ultra-think ultra! Üultra");
@@ -707,6 +826,7 @@ mod tests {
         t.quiet_for(5);
         assert_eq!(t.recorded(), 0);
         t.start();
+        t.age_notices(61);
         let got = t.until_typed();
         assert!(got.len() == 1 && got[0].1.contains("later") && !got[0].1.contains("hello"), "{got:?}");
         t.stop();
