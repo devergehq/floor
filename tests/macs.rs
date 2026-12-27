@@ -433,6 +433,7 @@ fn rows_from_before_belong_to_the_first_mac_whichever_kind_of_call_came_first_an
         }),
         ("the start of a page server that nobody uses", |f| {
             let a = App::start(f, Some(json!({"id":TOWER,"name":"Tower"})));
+            assert!(soon(|| f.one::<i64>("SELECT count(*) FROM first_mac") == 1), "before anyone asks");
             assert_eq!(a.health()["old_rows_mac"], TOWER);
             a.end();
         }),
@@ -749,6 +750,9 @@ struct App {
 
 impl App {
     fn start(f: &Floor, mac: Option<Value>) -> Self {
+        Self::start_with(f, mac, true)
+    }
+    fn start_with(f: &Floor, mac: Option<Value>, changes: bool) -> Self {
         let l = loop {
             let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
             if let Ok(v6) = TcpListener::bind(("::1", v4.local_addr().unwrap().port())) {
@@ -757,7 +761,7 @@ impl App {
         };
         let port = l[0].local_addr().unwrap().port();
         let mut line = json!({"agreement":1,"ports":[3,4],"address":format!("http://floor.localhost:{port}"),
-            "hostname":null,"changes":true,"end_sign_ins":false});
+            "hostname":null,"changes":changes,"end_sign_ins":false});
         if let Some(m) = mac {
             line["mac"] = m;
         }
@@ -839,6 +843,37 @@ fn health_shows_the_mac_of_old_rows_only_where_there_can_be_several() {
     assert!(h.get("old_rows_mac").is_none() && h["store"].get("old_rows_mac").is_none(), "{h}");
     app.end();
     assert_eq!(f.one::<i64>("SELECT count(*) FROM macs"), 0);
+}
+
+#[test]
+fn with_changes_off_the_store_stays_as_it_is_and_the_mac_is_noted_once_they_are_on() {
+    for told in [true, false] {
+        let f = Floor::new();
+        alone(&f);
+        f.sql().execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        // Told by the start line, or only by `mac.json`.
+        let mac = told.then(|| json!({"id":TOWER,"name":"Tower"}));
+        f.mac_json(&records());
+        let files = || {
+            let wal = std::fs::read(f.0.path().join("f.db-wal")).unwrap_or_default();
+            (std::fs::read(f.db()).unwrap(), wal)
+        };
+        let before = files();
+        let mut app = App::start_with(&f, mac, false);
+        for _ in 0..2 {
+            let h = app.health();
+            assert!(h.get("old_rows_mac").is_some_and(Value::is_null), "told {told}: {h}");
+        }
+        assert!(app.get("/wall", "").starts_with("HTTP/1.1 200"));
+        assert!(files() == before, "told {told}: the store was written to");
+        // Without any use, so the store is asked and not the page.
+        writeln!(app.tool.stdin.as_mut().unwrap(), "{{\"changes\":true}}").unwrap();
+        if told {
+            assert!(soon(|| f.one::<i64>("SELECT count(*) FROM first_mac") == 1));
+        }
+        assert!(soon(|| app.health()["old_rows_mac"] == TOWER), "told {told}");
+        app.end();
+    }
 }
 
 // ---------------------------------------------------------------- the store, there and back

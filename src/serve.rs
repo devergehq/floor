@@ -86,10 +86,8 @@ pub fn run(store: Store, port: u16, name: Option<&str>) -> Res<()> {
 pub fn run_from_app() -> Res<()> {
     app::catch_term();
     let Some(start) = app::start()? else { return Ok(()) };
-    let store = Store::open().map_err(|e| if e.is::<Refused>() { Exit(78, e.to_string()).into() } else { e })?;
-    if let Some(mac) = &start.mac {
-        store.note(mac, true)?;
-    }
+    let store =
+        Store::open_for_the_app().map_err(|e| if e.is::<Refused>() { Exit(78, e.to_string()).into() } else { e })?;
     let port = start.listeners[0].local_addr()?.port();
     let mut site = Site::new(store, port, start.hostname);
     site.trial = app::is_trial(&start.address);
@@ -97,7 +95,8 @@ pub fn run_from_app() -> Res<()> {
     site.changes = start.changes;
     notify::set(&site.notices, start.changes && !site.trial);
     notify::start(&site.notices, start.mac.as_ref());
-    site.several = start.mac.is_some();
+    site.mac = start.mac;
+    site.note_mac();
     let (tx, rx) = channel();
     let ending = Ending::default();
     app::listen_to_the_app(&tx, &ending.begun)?;
@@ -294,8 +293,10 @@ struct Site {
     /// Whether sessions may be told what is new.
     notices: notify::Gate,
     trial: bool,
-    /// Whether this Mac keeps the records for others too.
-    several: bool,
+    /// This Mac, if it keeps the records for others too.
+    mac: Option<Mac>,
+    /// Whether the store has it.
+    noted: bool,
     /// Asked for each request: this Mac, if it does, and an error if it may have no store open.
     role: fn() -> Res<Option<Mac>>,
     /// Links that still work, in memory only, and when each stops.
@@ -316,7 +317,8 @@ impl Site {
             changes: true,
             notices: notify::Gate::default(),
             trial: false,
-            several: false,
+            mac: None,
+            noted: false,
             role: caller::records,
             links: vec![],
             clock: Box::new(clock),
@@ -341,6 +343,7 @@ impl Site {
                 if let Some(on) = v["changes"].as_bool() {
                     self.changes = on && !self.trial;
                     notify::set(&self.notices, self.changes);
+                    self.note_mac();
                 }
                 if let Some(ticket) = v["open"].as_str() {
                     self.open(ticket, tx);
@@ -380,6 +383,16 @@ impl Site {
             .any(|(k, v)| k == COOKIE && self.cookies.iter().any(|c| same(c, v)))
     }
 
+    /// Tells the store that this Mac has the records, so that rows from before get the right one after a move. Not
+    /// while changes are off: the store may still be put back. If it fails, the next request tries again.
+    fn note_mac(&mut self) {
+        let Some(mac) = self.mac.as_ref().filter(|_| self.changes && !self.noted) else { return };
+        match self.store.note(mac, true) {
+            Ok(()) => self.noted = true,
+            Err(e) => app::note(&format!("this Mac could not be noted in the store: {e}. Trying again")),
+        }
+    }
+
     fn answer(&mut self, head: &str, body: &str) -> Answer {
         // Who asks changes nothing here, because no change on this page is a sign-off. One that says it and cannot be
         // understood is refused all the same, and never taken for this Mac.
@@ -388,7 +401,10 @@ impl Site {
             return Answer::text("400 Bad Request", why);
         }
         match (self.role)() {
-            Ok(mac) => self.several = self.several || mac.is_some(),
+            Ok(mac) => {
+                self.mac = self.mac.take().or(mac);
+                self.note_mac();
+            }
             Err(e) => return Answer::text("503 Service Unavailable", e.to_string()),
         }
         let mut first = head.lines().next().unwrap_or("").split(' ');
@@ -516,7 +532,7 @@ impl Site {
             "last_use": self.last_use, "unsent": self.unsent });
         match self.store.health() {
             Ok(mut s) => {
-                if self.several {
+                if self.mac.is_some() {
                     v["old_rows_mac"] = s["old_rows_mac"].take();
                 }
                 s.as_object_mut().expect("an object").remove("old_rows_mac");

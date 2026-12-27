@@ -508,6 +508,12 @@ impl Store {
         Ok(s)
     }
 
+    /// The store for a page that the app runs. It writes nothing by itself, because the app may still put the store back.
+    pub fn open_for_the_app() -> Res<Self> {
+        caller::records()?;
+        Self::at(store_path()?)
+    }
+
     /// Asks again who is calling and whether this Mac may have a store open. For a program that lives long.
     pub fn renew(&mut self) -> Res<()> {
         caller::records()?;
