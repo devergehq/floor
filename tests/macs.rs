@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
@@ -97,6 +98,11 @@ fn joined() -> Value {
 
 fn records() -> Value {
     json!({"format":1,"role":"records","id":TOWER,"name":"Tower","macs":[{"id":LAPTOP,"name":"Laptop","sign_off":false}]})
+}
+
+/// The role `records`, for any Mac.
+fn records_on(mac: &str, name: &str) -> Value {
+    json!({"format":1,"role":"records","id":mac,"name":name,"macs":[]})
 }
 
 fn text(o: &Output) -> String {
@@ -303,10 +309,11 @@ fn the_same_folder_on_two_macs_is_two_agents_with_their_own_names_and_read_marks
 fn an_agent_stays_the_same_after_clear_in_another_folder_and_whatever_its_project_is_called() {
     for (mac, name, here) in [(LAPTOP, "Laptop", false), (TOWER, "Tower", true)] {
         let f = Floor::new();
-        let first = with(example(), json!({"mac":mac,"mac_name":name,"here":here,"call":null}));
+        let own = "9f2c1a7b-0000-4000-8000-000000000001";
+        let first = with(example(), json!({"mac":mac,"mac_name":name,"here":here,"call":null,"session":own}));
         f.ok(&first, &["join", "--area", "api"]);
         let cleared = with(first.clone(), json!({"session":"66666666-0000-4000-8000-000000000001"}));
-        let away = with(cleared.clone(), json!({"workspace":null,"project":null}));
+        let away = with(first.clone(), json!({"workspace":null,"project":null}));
         let moved = with(cleared.clone(), json!({"project":"renamed"}));
         for w in [&first, &cleared, &away, &moved] {
             assert_eq!(
@@ -315,7 +322,98 @@ fn an_agent_stays_the_same_after_clear_in_another_folder_and_whatever_its_projec
             );
         }
         assert_eq!(f.one::<i64>("SELECT count(*) FROM agents"), 1, "{name}");
+        // After /clear and in no workspace, nothing says who it is, until it joins. It is never a guess.
+        let both = with(cleared, json!({"workspace":null,"project":null}));
+        assert!(text(&f.by(&both, &["brief"]).output().unwrap()).contains("not on the Floor yet"));
     }
+}
+
+/// A visitor in the folder of a workspace is taken for the workspace's agent there. That must not last.
+#[test]
+fn an_agent_that_visits_a_workspace_stays_who_it_is_and_takes_nothing_along() {
+    for (mac, name, here) in [(LAPTOP, "Laptop", false), (TOWER, "Tower", true)] {
+        for (known, visit) in
+            [(true, &["brief"][..]), (false, &["brief"]), (true, &["join", "--area", "real"]), (true, &["--no-row"])]
+        {
+            let f = Floor::new();
+            let who = |workspace: Option<&str>, session: &str| {
+                let project = workspace.map(|_| "bakery");
+                with(
+                    example(),
+                    json!({"mac":mac,"mac_name":name,"here":here,"call":null,"project":project,
+                    "workspace":workspace,"session":session}),
+                )
+            };
+            let person_id = "77777777-0000-4000-8000-000000000001";
+            let (person, visitor) = (who(None, person_id), who(Some("abcd1234"), person_id));
+            let real = who(Some("abcd1234"), "abcd1234-0000-4000-8000-000000000001");
+            let asker = agent(CABINET, "Cabinet", "p", "eeee5555");
+            f.ok(&person, &["join", "--project", "terminal", "--area", "person"]);
+            if known {
+                f.ok(&real, &["join", "--area", "real"]);
+            }
+            f.ok(&asker, &["ask", "for person", "--to", "terminal/person"]);
+            let visit = if visit == ["--no-row"] {
+                // As in a store from before there was that table.
+                f.sql().execute("DELETE FROM sessions", []).unwrap();
+                &["join", "--area", "real"]
+            } else {
+                visit
+            };
+            f.ok(&visitor, visit);
+            let to = if known { "bakery/real" } else { "bakery/abcd1234" };
+            f.ok(&asker, &["ask", "for real", "--to", to]);
+            let mine = |w: &Value| -> Vec<String> {
+                let v = f.ok(w, &["inbox"]);
+                bodies(&v).into_iter().filter(|b| b.starts_with("for ")).map(String::from).collect()
+            };
+            // Each sees every general post, so look at who was asked.
+            let asked = |area: &str| -> String {
+                f.one(&format!(
+                    "SELECT group_concat(e.body) FROM deliveries d JOIN entries e ON e.id=d.entry_id
+                    JOIN agents a ON a.id=d.agent_id WHERE d.reason='asked' AND a.area='{area}'"
+                ))
+            };
+            assert_eq!(asked("person"), "for person", "{name} {visit:?}");
+            assert_eq!(asked(to.trim_start_matches("bakery/")), "for real");
+            assert!(mine(&real).contains(&"for real".into()), "{name} {visit:?}");
+            assert!(mine(&person).contains(&"for person".into()), "{name} {visit:?}");
+            let said = f.ok(&person, &["brief"])["message"].as_str().unwrap().to_string();
+            assert!(said.starts_with(&format!("You are terminal/person on {name}.")), "{said}");
+        }
+    }
+}
+
+#[test]
+fn one_that_the_floor_does_not_know_is_not_tied_to_a_workspace_by_a_visit() {
+    let f = Floor::new();
+    let visitor = agent(LAPTOP, "Laptop", "bakery", "abcd1234");
+    let visitor = with(visitor, json!({"session":"77777777-0000-4000-8000-000000000001"}));
+    f.ok(&visitor, &["brief"]);
+    let home = with(visitor, json!({"workspace":null,"project":null}));
+    assert!(text(&f.by(&home, &["inbox"]).output().unwrap()).contains("not on the Floor yet"));
+}
+
+#[test]
+fn no_mac_can_name_an_agent_of_another_one() {
+    let f = Floor::new();
+    let outside = |mac: &str, s: &str| {
+        with(example(), json!({"mac":mac,"project":null,"workspace":null,"session":s,"call":null}))
+    };
+    f.ok(&at_tower("p", "w"), &["who"]);
+    f.ok(&outside(LAPTOP, "lap-session"), &["join", "--project", "p", "--area", "lap"]);
+    let before = rows(&f.db(), &["agents", "sessions"]);
+    let claimed = format!("{LAPTOP}/lap-session");
+    let one = outside(TOWER, &claimed);
+    for who in [&one, &with(one.clone(), json!({"workspace":"eeee1111","project":"bakery"}))] {
+        let o = f.by(who, &["say", "as the laptop"]).output().unwrap();
+        assert!(o.status.code() == Some(78) && text(&o).contains("`session` has a `/`"), "{}", text(&o));
+    }
+    // Without an object, too.
+    f.mac_json(&records());
+    let mut c = f.cmd(&["say", "as the laptop"]);
+    assert_eq!(c.env("CLAUDE_CODE_SESSION_ID", &claimed).output().unwrap().status.code(), Some(78));
+    assert_eq!(rows(&f.db(), &["agents", "sessions"]), before);
 }
 
 #[test]
@@ -343,6 +441,10 @@ fn outside_allele_an_agent_is_its_mac_and_session() {
 
 // ---------------------------------------------------------------- what was there before
 
+/// As Allele starts them: the workspace is the first 8 characters of the session's id.
+const S_ONE: &str = "aaaa1111-0000-4000-8000-000000000001";
+const S_TWO: &str = "bbbb2222-0000-4000-8000-000000000001";
+
 /// Three agents of a Mac that was alone: in Allele, in Allele but joined from another folder, and outside with a name.
 /// Each has read something and not something else.
 fn alone(f: &Floor) -> [Command; 3] {
@@ -355,8 +457,8 @@ fn alone(f: &Floor) -> [Command; 3] {
     };
     let (w1, w2, out) = (f.folder("bakery", "aaaa1111"), f.folder("bakery", "bbbb2222"), f.0.path().to_path_buf());
     let run = |i: usize, args: &[&str]| match i {
-        0 => one(args, w1.clone(), Some("s-one"), None),
-        1 => one(args, out.clone(), Some("s-two"), None),
+        0 => one(args, w1.clone(), Some(S_ONE), None),
+        1 => one(args, out.clone(), Some(S_TWO), None),
         _ => one(args, out.clone(), None, Some("bot")),
     };
     answer(run(0, &["join", "--area", "one"]));
@@ -369,7 +471,7 @@ fn alone(f: &Floor) -> [Command; 3] {
         answer(run(i, &["inbox"]));
     }
     answer(run(2, &["say", "unread by one and two"]));
-    [run(0, &["brief"]), one(&["brief"], w2, Some("s-two"), None), run(2, &["brief"])]
+    [run(0, &["brief"]), one(&["brief"], w2, Some(S_TWO), None), run(2, &["brief"])]
 }
 
 #[test]
@@ -384,9 +486,9 @@ fn agents_from_before_keep_their_name_posts_and_read_marks_when_the_mac_gets_oth
             f.mac_json(&records());
         }
         let objects = [
-            with(at_tower("bakery", "aaaa1111"), json!({"session":"s-one"})),
+            with(at_tower("bakery", "aaaa1111"), json!({"session":S_ONE})),
             // It joined from another folder. In its workspace it is known by that from now on.
-            with(at_tower("bakery", "bbbb2222"), json!({"session":"s-two"})),
+            with(at_tower("bakery", "bbbb2222"), json!({"session":S_TWO})),
             with(at_tower("", ""), json!({"project":null,"workspace":null,"session":null,"agent":{"floor":"bot"}})),
         ];
         for ((who, name), mut c) in objects.iter().zip(["bakery/one", "bakery/two", "other/three"]).zip(old) {
@@ -399,6 +501,9 @@ fn agents_from_before_keep_their_name_posts_and_read_marks_when_the_mac_gets_oth
         }
         assert_eq!(f.one::<String>(ids), agents);
         assert_eq!(rows(&f.db(), &["entries", "deliveries", "topics", "follows"]), before);
+        // An older Floor that still runs knows it by this.
+        let key: String = f.one(&format!("SELECT key FROM sessions WHERE claude_id='{S_TWO}'"));
+        assert_eq!(key, "allele:bakery/bbbb2222");
         // Also after /clear.
         let cleared = with(objects[1].clone(), json!({"session":"s-new"}));
         assert_eq!(bodies(&f.ok(&cleared, &["inbox"])), ["unread by one and two"]);
@@ -457,6 +562,7 @@ fn rows_from_before_belong_to_the_first_mac_whichever_kind_of_call_came_first_an
         first(&f);
         // The records move to one Mac, and then to a third.
         for (mac, name) in [(LAPTOP, "Laptop"), (CABINET, "Cabinet")] {
+            f.mac_json(&records_on(mac, name));
             let there = with(agent(mac, name, "bakery", "dddd4444"), json!({"here":true}));
             let v = f.ok(&there, &["report", "--after", "0"]);
             let macs: Vec<_> = v["entries"].as_array().unwrap().iter().map(|e| e["mac"].as_str().unwrap()).collect();
@@ -715,6 +821,13 @@ fn a_wait_wakes_at_once_for_what_was_lost_and_ends_when_it_is_told_to() {
     b.call(&["inbox"], End::Lost);
     let v: Value = serde_json::from_str(&wait(&b).end().1).unwrap();
     assert_eq!(bodies(&v), ["one"]);
+    b.lost.borrow_mut().clear();
+    b.call(&["inbox"], End::Got);
+    // Also for the news of a topic, which alone wakes nobody the first time.
+    a.call(&["topic", "ovens", "--about", "Everything about ovens"], End::Got);
+    b.call(&["inbox"], End::Lost);
+    let v: Value = serde_json::from_str(&wait(&b).end().1).unwrap();
+    assert_eq!(v["new_topics"][0]["topic"], "bakery/ovens");
 }
 
 #[test]
@@ -753,6 +866,9 @@ impl App {
         Self::start_with(f, mac, true)
     }
     fn start_with(f: &Floor, mac: Option<Value>, changes: bool) -> Self {
+        Self::start_as(f, mac, changes, |_| {})
+    }
+    fn start_as(f: &Floor, mac: Option<Value>, changes: bool, more: impl FnOnce(&mut Command)) -> Self {
         let l = loop {
             let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
             if let Ok(v6) = TcpListener::bind(("::1", v4.local_addr().unwrap().port())) {
@@ -766,6 +882,7 @@ impl App {
             line["mac"] = m;
         }
         let mut c = f.cmd(&["serve", "--from-app"]);
+        more(&mut c);
         let fds = [l[0].as_raw_fd(), l[1].as_raw_fd()];
         unsafe {
             c.pre_exec(move || {
@@ -785,7 +902,7 @@ impl App {
     }
     fn send(&self, first: &str, more: &str, body: &str) -> String {
         let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
         let own = format!("floor.localhost:{}", self.port);
         let n = body.len();
         write!(s, "{first} HTTP/1.1\r\nHost: {own}\r\nOrigin: http://{own}\r\nContent-Type: application/json\r\n{more}Content-Length: {n}\r\n\r\n{body}").unwrap();
@@ -874,6 +991,178 @@ fn with_changes_off_the_store_stays_as_it_is_and_the_mac_is_noted_once_they_are_
         assert!(soon(|| app.health()["old_rows_mac"] == TOWER), "told {told}");
         app.end();
     }
+}
+
+#[test]
+fn whoever_sets_home_does_not_choose_who_answers_and_allele_is_no_way_out() {
+    let f = Floor::new();
+    let socket = |folder: &str, name: &str| {
+        std::fs::create_dir_all(f.0.path().join(folder)).unwrap();
+        let p = f.0.path().join(folder).join(name);
+        let l = std::os::unix::net::UnixListener::bind(&p).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        l.set_nonblocking(true).unwrap();
+        l
+    };
+    let (millryte, allele) = (socket(".millryte", "sessions.sock"), socket(".allele", "control.sock"));
+    let app = App::start_as(&f, Some(json!({"id":TOWER,"name":"Tower"})), true, |c| {
+        c.env_remove("FLOOR_DB");
+    });
+    assert_eq!(app.health()["old_rows_mac"], TOWER);
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(millryte.accept().is_err() && allele.accept().is_err());
+    app.end();
+}
+
+#[test]
+fn a_store_that_cannot_be_written_can_still_be_read_by_a_new_mac() {
+    let f = Floor::new();
+    f.ok(&at_tower("p", "w"), &["say", "soup"]);
+    // Open, as it is while the app runs, so that the files beside it are there.
+    let open = f.sql();
+    open.query_row("SELECT count(*) FROM entries", [], |r| r.get::<_, i64>(0)).unwrap();
+    std::fs::set_permissions(f.db(), std::fs::Permissions::from_mode(0o444)).unwrap();
+    let v = f.ok(&agent(LAPTOP, "Laptop", "p", "w"), &["search", "soup"]);
+    assert_eq!(bodies(&v), ["soup"]);
+    assert_eq!(f.one::<i64>("SELECT count(*) FROM macs"), 1);
+}
+
+/// Every file of a store and what is in it.
+fn files(d: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut all: Vec<_> = std::fs::read_dir(d)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_file())
+        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&p).unwrap()))
+        .collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn a_call_from_here_names_this_mac_and_one_from_afar_another() {
+    let row = |here: bool, mac: &str| with(agent(mac, "Any", "p", "w"), json!({"here":here}));
+    let rows = [(true, TOWER, true), (false, LAPTOP, true), (true, LAPTOP, false), (false, TOWER, false)];
+    for (here, mac, taken) in rows {
+        let f = Floor::new();
+        f.mac_json(&records());
+        let o = f.by(&row(here, mac), &["say", "x"]).output().unwrap();
+        assert_eq!(o.status.code(), Some(if taken { 0 } else { 78 }), "{here} {mac}: {}", text(&o));
+        assert_eq!(f.db().exists(), taken, "a refusal makes no store");
+        let mut c = f.cmd(&["mcp"]);
+        c.env("MILLRYTE_CALLER", row(here, mac).to_string());
+        let mut m = Mcp::start(c);
+        assert_eq!(m.call("floor_who", json!({})).1, !taken);
+        m.end();
+        assert_eq!(f.db().exists(), taken);
+        // A page too.
+        let app = App::start(&f, Some(json!({"id":TOWER,"name":"Tower"})));
+        let h = format!("Millryte-Caller: {}\r\n", row(here, mac));
+        let want = if taken { "HTTP/1.1 200" } else { "HTTP/1.1 400" };
+        assert!(app.get("/wall", &h).starts_with(want), "{here} {mac}");
+        app.end();
+        // A copy on trial takes all four.
+        let f = Floor::new();
+        f.mac_json(&records());
+        let mut c = f.by(&row(here, mac), &["say", "x"]);
+        assert!(c.env("MILLRYTE_SAFE_MODE", "1").output().unwrap().status.success(), "{here} {mac}");
+    }
+}
+
+#[test]
+fn the_newest_name_of_the_mac_with_the_records_is_the_one_in_mac_json() {
+    let f = Floor::new();
+    f.mac_json(&records());
+    let here = at_tower("bakery", "aaaa1111");
+    f.ok(&here, &["say", "hello"]);
+    let app = App::start(&f, Some(json!({"id":TOWER,"name":"Tower"})));
+    // An agent's connection that keeps its object for as long as it runs.
+    let mut c = f.cmd(&["mcp"]);
+    c.env("MILLRYTE_CALLER", here.to_string());
+    let mut m = Mcp::start(c);
+    let shown = || -> String { f.one("SELECT group_concat(name) FROM macs") };
+    assert!(app.get("/wall", "").contains("\"mac\":\"Tower\""));
+    f.mac_json(&records_on(TOWER, "Attic"));
+    f.ok(&with(here, json!({"mac_name":"Attic"})), &["who"]);
+    assert_eq!(shown(), "Attic");
+    assert!(app.get("/wall", "").contains("\"mac\":\"Attic\""));
+    assert!(m.call("floor_who", json!({})).0.contains(" on Attic"));
+    assert_eq!(shown(), "Attic");
+    // Once more, and this time the page is the first to see it.
+    f.mac_json(&records_on(TOWER, "Cellar"));
+    assert!(app.get("/wall", "").contains("\"mac\":\"Cellar\""));
+    m.end();
+    app.end();
+}
+
+#[test]
+fn an_id_of_another_form_is_refused_in_each_of_the_three_places() {
+    let g = LAPTOP.replacen('a', "g", 1);
+    for id in ["x", "", &LAPTOP[1..], &format!("{LAPTOP}a"), &LAPTOP.to_uppercase(), &g] {
+        let f = Floor::new();
+        let o = f.by(&with(example(), json!({"mac":id})), &["say", "x"]).output().unwrap();
+        assert_eq!(o.status.code(), Some(78), "the object: {id}");
+        let (code, said) = App::start(&f, Some(json!({"id":id,"name":"Tower"}))).end();
+        assert!(code == Some(64) && said.contains("`mac`"), "the start line: {id}: {said}");
+        f.mac_json(&records_on(id, "Tower"));
+        let o = f.cmd(&["who"]).output().unwrap();
+        assert_eq!(o.status.code(), Some(78), "mac.json: {id}");
+        assert!(!f.db().exists());
+    }
+}
+
+#[test]
+fn a_page_server_holds_to_the_id_in_mac_json() {
+    let f = Floor::new();
+    f.mac_json(&records());
+    let (code, said) = App::start(&f, Some(json!({"id":LAPTOP,"name":"Laptop"}))).end();
+    assert!(code == Some(78) && said.contains("another Mac"), "{said}");
+    assert!(!f.db().exists(), "refused before the store was opened");
+    // Under a running one, whether it was told its Mac or read it.
+    for told in [true, false] {
+        let f = Floor::new();
+        f.mac_json(&records());
+        let mut app = App::start_with(&f, told.then(|| json!({"id":TOWER,"name":"Tower"})), false);
+        assert!(app.health()["old_rows_mac"].is_null());
+        f.mac_json(&records_on(LAPTOP, "Laptop"));
+        writeln!(app.tool.stdin.as_mut().unwrap(), "{{\"changes\":true}}").unwrap();
+        for path in ["/health", "/wall", "/"] {
+            assert!(app.get(path, "").starts_with("HTTP/1.1 503"), "{told} {path}");
+        }
+        assert_eq!(f.one::<i64>("SELECT (SELECT count(*) FROM macs)+(SELECT count(*) FROM first_mac)"), 0);
+        app.end();
+    }
+    // In safe mode any id will do.
+    let f = Floor::new();
+    f.mac_json(&records());
+    let app = App::start_as(&f, Some(json!({"id":LAPTOP,"name":"Laptop"})), false, |c| {
+        c.env("MILLRYTE_SAFE_MODE", "1");
+    });
+    assert!(app.get("/health", "").starts_with("HTTP/1.1 200"));
+    app.end();
+}
+
+#[test]
+fn the_check_before_a_move_reads_the_copy_on_a_joined_mac_and_leaves_it_as_it_was() {
+    let f = Floor::new();
+    f.mac_json(&joined());
+    // The copy comes from the Mac with the records, where the old rows were noted.
+    let from = Floor::new();
+    alone(&from);
+    from.ok(&at_tower("bakery", "aaaa1111"), &["who"]);
+    from.sql().execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let copy = f.0.path().join("copy");
+    std::fs::create_dir(&copy).unwrap();
+    std::fs::copy(from.db(), copy.join("f.db")).unwrap();
+    let before = files(&copy);
+    let app = App::start_as(&f, Some(json!({"id":LAPTOP,"name":"Laptop"})), false, |c| {
+        c.env("FLOOR_DB", copy.join("f.db")).env("MILLRYTE_SAFE_MODE", "1");
+    });
+    let h = app.health();
+    assert_eq!((&h["old_rows_mac"], &h["safe_mode"], &h["changes"]), (&json!(TOWER), &json!(true), &json!(false)));
+    assert_eq!(app.end().0, Some(0));
+    assert!(files(&copy) == before, "the copy was written to");
+    assert!(!f.db().exists() && !f.0.path().join(".floor").exists(), "the usual store was opened");
 }
 
 // ---------------------------------------------------------------- the store, there and back

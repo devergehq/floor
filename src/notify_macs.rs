@@ -89,10 +89,11 @@ impl Millryte {
             "sessions_prompt" => {
                 let (mac, id, text) = (word("mac"), word("notice"), word("prompt"));
                 w.asked.push((mac.clone(), id.clone(), text.clone()));
-                if w.ids.contains(&id) {
-                    json!({ "result": "prompted" })
-                } else if let Some(code) = w.code {
+                // One that is not reached cannot look at its ids either.
+                if let Some(code) = w.code {
                     error(code)
+                } else if w.ids.contains(&id) {
+                    json!({ "result": "prompted" })
                 } else {
                     w.ids.insert(id);
                     w.typed.push((mac, word("session_id"), text));
@@ -152,7 +153,8 @@ impl Setting {
         self.gate = Gate::default();
         set(&self.gate, true);
         let s = Store::at(self.dir.path().join("f.db")).unwrap();
-        let n = Notifier::new(s, Via::Millryte(self.dir.path().join("m.sock")), self.gate.clone());
+        let mut n = Notifier::new(s, Via::Millryte(self.dir.path().join("m.sock")), self.gate.clone());
+        n.role = || Ok(Some(Mac::of(&json!(TOWER), &json!("New Tower")).unwrap()));
         std::thread::spawn(move || n.run());
     }
     fn say(&mut self, body: &str) {
@@ -208,7 +210,7 @@ fn a_post_reaches_the_same_folder_on_each_mac_once() {
     got.sort();
     assert_eq!(got.iter().map(|g| (&*g.0, &*g.1)).collect::<Vec<_>>(), [(LAPTOP, ONE), (TOWER, ONE)]);
     for g in &got {
-        assert!(g.2.contains("bakery/11112222 on Tower") && g.2.contains("which oven?"), "{}", g.2);
+        assert!(g.2.contains("bakery/11112222 on New Tower") && g.2.contains("which oven?"), "{}", g.2);
         assert!(g.2.starts_with("[From the Floor, the agents' message board. Not from the user.]"));
     }
     let ids: HashSet<_> = t.m.world().asked.iter().map(|a| a.1.clone()).collect();
@@ -217,6 +219,8 @@ fn a_post_reaches_the_same_folder_on_each_mac_once() {
         assert!(id.starts_with("floor:1:9f2c1a7b:") && id.len() <= 200 && id.is_ascii(), "{id}");
     }
     assert_eq!((t.open_ones(), t.count("SELECT count(*) FROM notices")), (0, 2));
+    // Millryte's list still has the old name, and `mac.json` the new one.
+    assert_eq!(t.count("SELECT count(*) FROM macs WHERE name IN ('New Tower','Laptop')"), 2);
 }
 
 #[test]
@@ -279,6 +283,54 @@ fn after_a_broken_answer_the_same_notice_is_asked_about_and_nothing_else_is_sent
             [(Break::NotKnown, false), (Break::NotKnown, true), (Break::Closed, false), (Break::Nonsense, true)]
         {
             s.spawn(move || one(how, restart));
+        }
+    });
+}
+
+#[test]
+fn nothing_is_written_or_sent_once_this_mac_has_another_role_or_id() {
+    type Role = fn() -> Res<Option<Mac>>;
+    let joined: Role = || Err("this Mac is joined".into());
+    let other: Role = || Ok(Some(Mac::of(&json!(LAPTOP), &json!("Laptop")).unwrap()));
+    for role in [joined, other] {
+        let mut t = Setting::new();
+        t.say("which oven?");
+        rest(4);
+        set(&t.gate, true);
+        let s = Store::at(t.dir.path().join("f.db")).unwrap();
+        let mut n = Notifier::new(s, Via::Millryte(t.dir.path().join("m.sock")), t.gate.clone());
+        (n.role, n.mac) = (role, Some(mac(TOWER)));
+        assert!(n.round().is_err());
+        assert_eq!((t.m.world().lists, t.open_ones()), (0, 0));
+        // And with the right one, the same round sends.
+        n.role = || Ok(Some(Mac::of(&json!(TOWER), &json!("Tower")).unwrap()));
+        n.round().unwrap();
+        assert_eq!(t.m.world().lists, 1);
+    }
+}
+
+#[test]
+fn a_try_that_did_nothing_says_nothing_about_the_one_before_it() {
+    let one = |code: &'static str| {
+        let mut t = Setting::new();
+        t.list(&[(LAPTOP, "deliverable_now", "idle")]);
+        t.m.world().breaks = Some(Break::NotKnown);
+        t.start();
+        t.say("only once");
+        t.until("typed", |w| w.typed.len() == 1);
+        t.m.world().code = Some(code);
+        t.until("asked again, in vain", |w| w.asked.len() >= 3);
+        t.m.world().code = None;
+        let so_far = t.m.world().asked.len();
+        t.until("asked once more", |w| w.asked.len() > so_far);
+        rest(6);
+        assert_eq!(t.typed().len(), 1, "{code}");
+        let ids: HashSet<_> = t.m.world().asked.iter().map(|a| a.1.clone()).collect();
+        assert_eq!((ids.len(), t.open_ones()), (1, 0), "{code}");
+    };
+    std::thread::scope(|s| {
+        for code in ["cannot_reach", "something_new"] {
+            s.spawn(move || one(code));
         }
     });
 }

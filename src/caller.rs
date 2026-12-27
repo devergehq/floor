@@ -72,7 +72,7 @@ impl Caller {
                 .collect::<Result<_, _>>()?,
             _ => return Err("`lost` is not a list".into()),
         };
-        Ok(Self {
+        Self {
             mac: Mac::of(&v["mac"], &v["mac_name"])?,
             here: v["here"].as_bool().ok_or("`here` must be true or false")?,
             project: word(&v["project"], "project")?,
@@ -81,14 +81,44 @@ impl Caller {
             agent: word(&v["agent"]["floor"], "agent")?,
             call: word(&v["call"], "call")?,
             lost,
-        })
+        }
+        .whole()
+    }
+
+    /// A Mac says these about its own agents. In the store a `/` stands between them and the Mac, so with one in it, a
+    /// call could name an agent of another Mac.
+    fn whole(self) -> Result<Self, String> {
+        let all = [("project", &self.project), ("workspace", &self.workspace), ("session", &self.session)];
+        match all.iter().find(|(_, v)| v.as_ref().is_some_and(|v| v.contains('/'))) {
+            Some((what, _)) => Err(format!("`{what}` has a `/` in it")),
+            None => Ok(self),
+        }
+    }
+
+    /// With the role `records`, a call is from here exactly if it names this Mac. Otherwise a wrong Mac could be noted
+    /// for all old rows, for good. This Mac's name is the one in `mac.json`: a program that lives long has an old one.
+    pub fn held_to(mut self, records: Option<&Mac>) -> Result<Self, String> {
+        if let Some(own) = records {
+            let same = self.mac.id == own.id;
+            if self.here != same {
+                let what = if same { "is this one, and `here` is false" } else { "is another one, and `here` is true" };
+                return Err(format!("its Mac {what}"));
+            }
+            if same {
+                self.mac = own.clone();
+            }
+        }
+        Ok(self)
     }
 
     /// What Millryte said about this call. If it said something that cannot be read, that is an error, and never
     /// taken for a call from here.
     pub fn given() -> Res<Option<Self>> {
         let Some(v) = std::env::var_os(VARIABLE) else { return Ok(None) };
+        // A Mac that may open no store is refused where the store is opened. `floor guide` needs none.
+        let own = records().ok().flatten();
         let read = v.to_str().ok_or("it is not text".to_string()).and_then(Self::read);
+        let read = read.and_then(|c| c.held_to(own.as_ref()));
         read.map(Some).map_err(|e| {
             let why = format!("{VARIABLE} does not say who is calling: {e}. Nothing was done");
             Exit(78, why).into()
@@ -102,7 +132,7 @@ impl Caller {
         }
         // An agent's connection can be older than the link between Macs, and then it gives no object. The Mac is
         // known all the same.
-        Ok(records()?.map(|mac| {
+        let own = records()?.map(|mac| {
             let var = |k| std::env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
             let (project, workspace) = std::env::current_dir().ok().and_then(|d| crate::store::workspace(&d)).unzip();
             Self {
@@ -115,7 +145,10 @@ impl Caller {
                 call: None,
                 lost: vec![],
             }
-        }))
+            .whole()
+            .map_err(|e| Exit(78, format!("it is not known who is calling: {e}. Nothing was done")).into())
+        });
+        own.transpose()
     }
 }
 
@@ -146,7 +179,7 @@ fn role_in(home: &Path) -> Result<Role, String> {
     }
     match v["role"].as_str() {
         Some("records") => Mac::read(&v).map(Role::Records),
-        Some("joined") => Mac::read(&v["records"]).map(|m| Role::Joined(m.name)),
+        Some("joined") => Mac::read(&v).and(Mac::read(&v["records"])).map(|m| Role::Joined(m.name)),
         _ => Err(format!("its role is {}", v["role"])),
     }
 }
@@ -182,6 +215,20 @@ pub fn records() -> Res<Option<Mac>> {
     }
 }
 
+/// For a program that lives long and was told at its start which Mac this is. The id in `mac.json` stays for as long as
+/// the Mac does, so another one means that one of the two is wrong, and nothing may be written under either.
+pub fn still(told: Option<&Mac>, own: Option<&Mac>) -> Res<()> {
+    match (told, own) {
+        (Some(t), Some(o)) if t.id != o.id => Err(Exit(
+            78,
+            "~/.millryte/mac.json names another Mac than this page was started for. Nothing was done. Start it again"
+                .into(),
+        )
+        .into()),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -189,6 +236,30 @@ pub mod tests {
 
     pub const TOWER: &str = "c01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01d";
     pub const LAPTOP: &str = "3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a";
+
+    /// An id is exactly 64 lower-case hexadecimal characters.
+    pub fn bad_ids() -> Vec<String> {
+        let g = LAPTOP.replacen('a', "g", 1);
+        vec!["x".into(), "".into(), LAPTOP[1..].into(), format!("{LAPTOP}a"), LAPTOP.to_uppercase(), g]
+    }
+
+    #[test]
+    fn on_the_mac_with_the_records_here_and_the_id_say_the_same_or_it_is_refused() {
+        let own = Mac { id: TOWER.into(), name: "New name".into() };
+        for (here, mac, taken) in
+            [(true, TOWER, true), (false, LAPTOP, true), (true, LAPTOP, false), (false, TOWER, false)]
+        {
+            let mut e = example();
+            (e["here"], e["mac"]) = (json!(here), json!(mac));
+            let c = Caller::read(&e.to_string()).unwrap();
+            assert_eq!(c.clone().held_to(None), Ok(c.clone()), "nothing to hold it to");
+            let held = c.held_to(Some(&own));
+            assert_eq!(held.is_ok(), taken, "{here} {mac}");
+            if taken {
+                assert_eq!(held.unwrap().mac.name, if here { "New name" } else { "Laptop" });
+            }
+        }
+    }
 
     /// The agreement's own example.
     fn example() -> Value {
@@ -211,14 +282,18 @@ pub mod tests {
             ("format", json!(2)),
             ("format", Value::Null),
             ("mac", Value::Null),
-            ("mac", json!("3B6A")),
-            ("mac", json!(LAPTOP.to_uppercase())),
             ("here", Value::Null),
             ("workspace", json!(7)),
+            ("workspace", json!("a/b")),
+            ("project", json!("a/b")),
+            ("session", json!(format!("{TOWER}/s"))),
             ("lost", json!("x")),
             ("lost", json!([1])),
         ] {
             assert!(with(k, v.clone()).is_err(), "{k}: {v}");
+        }
+        for id in bad_ids() {
+            assert!(with("mac", json!(id)).is_err(), "{id}");
         }
         assert!(Caller::read("").is_err() && Caller::read("[]").is_err());
         // Null is an honest answer, a new field is not looked at, and a name cannot press a key.
@@ -243,6 +318,11 @@ pub mod tests {
         assert_eq!(say(&joined.to_string()), Ok(Role::Joined("Tower".into())));
         let records = json!({"format":1,"role":"records","id":TOWER,"name":"Tower","macs":[]});
         assert_eq!(say(&records.to_string()), Ok(Role::Records(tower)));
+        for id in bad_ids() {
+            let (mut own, mut other) = (records.clone(), joined.clone());
+            (own["id"], other["records"]["id"]) = (json!(id), json!(id));
+            assert!(say(&own.to_string()).is_err() && say(&other.to_string()).is_err(), "{id}");
+        }
         for bad in [
             "",
             "{",

@@ -329,6 +329,7 @@ fn run(cli: Cli, lock: Option<&Lock>) -> Res<()> {
             let deadline = (timeout > 0).then(|| start + Duration::from_secs(timeout));
             // First, so that what was lost wakes this one at once.
             s.take_back(&me)?;
+            let wait = wait && !s.topics_were_lost(&me)?;
             let turn = if wait { s.start_waiting(&me)? } else { 0 };
             while wait && !s.wanted(&me)? && deadline.is_none_or(|d| Instant::now() < d) {
                 match rest(s, Duration::from_secs(1), deadline, lock)? {

@@ -8,7 +8,7 @@
 //! On the Mac that keeps the records for others too, it asks Millryte instead, in the same words. Millryte passes a
 //! notice on to the Allele of the Mac where the session runs. That can break in the middle, so each notice has an id
 //! there, and one whose end is not known is asked about again with the same id and text until it is.
-use crate::caller::Mac;
+use crate::caller::{self, Mac};
 use crate::store::{Mark, News, NewsPost, Notice, Store};
 use crate::Res;
 use serde_json::{json, Value};
@@ -114,15 +114,21 @@ fn home_of_the_user() -> Option<PathBuf> {
 
 /// Starts it, if this is the real store. With a Mac named, for the sessions of every Mac.
 pub fn start(gate: &Gate, mac: Option<&Mac>) {
-    let gate = gate.clone();
+    let (gate, mac) = (gate.clone(), mac.cloned());
     let Some(via) = Via::find(mac.is_some()) else { return };
     std::thread::spawn(move || loop {
         std::thread::sleep(LOOK);
         if !*look(&gate) {
             continue;
         }
-        match Store::open() {
-            Ok(s) => Notifier::new(s, via.clone(), gate.clone()).run(),
+        // Opening the store notes this Mac, so its id is looked at first.
+        let own = caller::records().and_then(|own| caller::still(mac.as_ref(), own.as_ref()));
+        match own.and_then(|_| Store::open()) {
+            Ok(s) => {
+                let mut n = Notifier::new(s, via.clone(), gate.clone());
+                n.mac = mac.clone();
+                n.run()
+            }
             Err(e) => crate::app::note(&format!("no notices to sessions: {e}")),
         }
         std::thread::sleep(Duration::from_secs(60));
@@ -175,6 +181,10 @@ struct Notifier {
     asked: Option<Instant>,
     seen: (i64, i64),
     said: String,
+    /// This Mac, if it keeps the records for others too, and an error if it may have no store open.
+    role: fn() -> Res<Option<Mac>>,
+    /// This Mac, as the start line named it.
+    mac: Option<Mac>,
 }
 
 impl Notifier {
@@ -182,7 +192,7 @@ impl Notifier {
         let (tx, rx) = channel();
         let (done, busy, not_before, live) = Default::default();
         let (asked, seen, said) = Default::default();
-        Self { s, via, gate, tx, rx, done, busy, not_before, live, asked, seen, said }
+        Self { s, via, gate, tx, rx, done, busy, not_before, live, asked, seen, said, role: caller::records, mac: None }
     }
 
     /// Goes on after an error, with what it knows: a notice that is not recorded yet must not be sent again.
@@ -193,6 +203,12 @@ impl Notifier {
                 self.say(&format!("{e}. Trying again"));
             }
         }
+    }
+
+    fn own(&self) -> Res<Option<Mac>> {
+        let own = (self.role)()?;
+        caller::still(self.mac.as_ref(), own.as_ref())?;
+        Ok(own)
     }
 
     /// Once, and not each time it happens again.
@@ -250,6 +266,8 @@ impl Notifier {
             if !*open {
                 return Ok(());
             }
+            // If this Mac has another role or id by now, nothing more is written or sent.
+            self.own()?;
             self.record()?;
         }
         // The user's switch. It is read each time, so it works without a restart.
@@ -277,6 +295,7 @@ impl Notifier {
         if !*open || self.s.notices_off()? {
             return Ok(());
         }
+        let own = self.own()?;
         self.asked = Some(Instant::now());
         self.seen = newest;
         self.live.clear();
@@ -285,7 +304,8 @@ impl Notifier {
         }
         if self.via.far() {
             for m in &list.macs {
-                self.s.note(m, false)?;
+                // The newest name of this Mac is in `mac.json`.
+                self.s.note(own.as_ref().filter(|o| o.id == m.id).unwrap_or(m), false)?;
             }
             self.s.ended(&list.reached, newest)?;
         }
@@ -636,7 +656,8 @@ mod tests {
             set(&self.gate, true);
             if !std::mem::replace(&mut self.running, true) {
                 let s = Store::at(self.dir.path().join("f.db")).unwrap();
-                let n = Notifier::new(s, Via::Allele(self.dir.path().join("a.sock")), self.gate.clone());
+                let mut n = Notifier::new(s, Via::Allele(self.dir.path().join("a.sock")), self.gate.clone());
+                n.role = || Ok(None);
                 std::thread::spawn(move || n.run());
             }
         }

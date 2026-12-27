@@ -205,6 +205,14 @@ fn claude_session() -> Option<String> {
     std::env::var("CLAUDE_CODE_SESSION_ID").ok().filter(|s| !s.trim().is_empty())
 }
 
+/// The key of someone on the caller's Mac. Only the first Mac has none in it.
+fn own_key(c: &Caller, first: bool, what: &str, name: &str) -> String {
+    match first {
+        true => format!("{what}:{name}"),
+        false => format!("mac:{}/{what}:{name}", c.mac.id),
+    }
+}
+
 /// The Allele workspace a key stands for.
 fn workspace_in(key: &str) -> Option<&str> {
     match key.strip_prefix("allele:") {
@@ -686,10 +694,7 @@ impl Store {
     /// else.** The session's id changes after `/clear`, and two Macs can have a folder of the same name.
     fn key_of(&self, c: &Caller) -> Res<String> {
         let first = self.is_first(c)?;
-        let own = |what: &str, name: &str| match first {
-            true => format!("{what}:{name}"),
-            false => format!("mac:{}/{what}:{name}", c.mac.id),
-        };
+        let own = |what: &str, name: &str| own_key(c, first, what, name);
         match (&c.workspace, &c.session, &c.agent) {
             (Some(w), _, _) if first => self.key_from_before(w, c),
             (Some(w), _, _) => Ok(own("allele", w)),
@@ -720,12 +725,11 @@ impl Store {
         if let Some(k) = known(&self.db)? {
             return Ok(k);
         }
-        // It may have joined from another folder, under its session's id. It keeps its name, posts and marks, and
-        // from now on it is known by the workspace.
-        let old = match &c.session {
-            Some(s) => self.key_by_session(c, s)?.filter(|k| k.starts_with("claude:")),
-            None => None,
-        };
+        // The workspace's own agent may have joined from another folder, under its session's id. It keeps its name, posts
+        // and marks, and from now on it is known by the workspace. Allele names a workspace after the session that it
+        // starts there, so any other session is a visitor and stays who it is.
+        let its_own = c.session.as_ref().filter(|s| s.len() == 36 && s.get(..8) == Some(w));
+        let old = its_own.map(|s| own_key(c, true, "claude", s));
         if let Some(old) = old {
             let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
             if let Some(k) = known(&tx)? {
@@ -783,6 +787,11 @@ impl Store {
     }
 
     pub fn join(&mut self, key: &str, project: Option<&str>, area: &str, follow: &[String]) -> Res<Value> {
+        self.join_as(key, project, area, follow, true)
+    }
+
+    /// `asked` if the agent asked for it itself, and did not only write or read something in a workspace.
+    fn join_as(&mut self, key: &str, project: Option<&str>, area: &str, to: &[String], asked: bool) -> Res<Value> {
         let current: Option<String> =
             self.db.query_row("SELECT project FROM agents WHERE key=?1", [key], |r| r.get(0)).optional()?;
         let from_key = match &self.caller {
@@ -790,6 +799,10 @@ impl Store {
             None => key.strip_prefix("allele:").and_then(|k| k.split_once('/')).map(|k| k.0.to_string()),
         };
         let session = self.my_session()?;
+        let own = match self.caller.as_ref().and_then(|c| Some((c, c.session.as_ref()?))) {
+            Some((c, session)) => Some(own_key(c, self.is_first(c)?, "claude", session)),
+            None => None,
+        };
         let project = project
             .map(slug)
             .or(current)
@@ -807,7 +820,7 @@ impl Store {
         )?;
         let me = find(&tx, key)?.ok_or("could not join")?;
         follow_shared(&tx, me.id)?;
-        for t in follow {
+        for t in to {
             follow_in(&tx, &me, t, self.by)?;
         }
         let follows: String = tx.query_row(
@@ -816,8 +829,18 @@ impl Store {
             [me.id],
             |r| r.get(0),
         )?;
-        if let Some(c) = session {
-            tx.execute("INSERT OR REPLACE INTO sessions VALUES (?1,?2)", [c.as_str(), key])?;
+        if let Some(id) = session {
+            match own {
+                // It may be a visitor that the Floor does not know yet.
+                Some(_) if !asked => 0,
+                None => tx.execute("INSERT OR REPLACE INTO sessions VALUES (?1,?2)", [&id, key])?,
+                // One that only visits this workspace is somebody else at home, and stays that.
+                Some(own) => tx.execute(
+                    "INSERT OR IGNORE INTO sessions SELECT ?1,?2
+                     WHERE ?2=?3 OR NOT EXISTS (SELECT 1 FROM agents WHERE key=?3)",
+                    [&id, key, &own],
+                )?,
+            };
         }
         tx.commit()?;
         let on = on(self.mac_of(me.id)?);
@@ -830,7 +853,6 @@ impl Store {
     pub fn me(&mut self, key: &str) -> Res<Agent> {
         self.db.execute("UPDATE agents SET seen_at=datetime('now') WHERE key=?1", [key])?;
         if let Some(a) = find(&self.db, key)? {
-            self.remember_session(key)?;
             return Ok(a);
         }
         let Some(w) = workspace_in(key) else {
@@ -843,23 +865,10 @@ impl Store {
                 .into());
         };
         let w = w.to_string();
-        self.join(key, None, &w, &[])?;
+        self.join_as(key, None, &w, &[], false)?;
         let mut a = find(&self.db, key)?.ok_or("could not join")?;
         a.new = true;
         Ok(a)
-    }
-
-    /// Notes the session of an agent in Allele, to know it again in a folder that is no workspace.
-    fn remember_session(&self, key: &str) -> Res<()> {
-        if self.caller.as_ref().is_none_or(|c| c.workspace.is_none()) {
-            return Ok(());
-        }
-        let Some(id) = self.my_session()? else { return Ok(()) };
-        let known = "SELECT EXISTS(SELECT 1 FROM sessions WHERE claude_id=?1 AND key=?2)";
-        if !self.db.query_row(known, [&id, key], |r| r.get::<_, bool>(0))? {
-            self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?1,?2)", [&id, key])?;
-        }
-        Ok(())
     }
 
     fn rows(&self, sql: &str, p: impl rusqlite::Params, f: fn(&Row) -> rusqlite::Result<Value>) -> Res<Vec<Value>> {
@@ -1394,6 +1403,17 @@ impl Store {
             [me.id],
             |r| r.get(0),
         )?)
+    }
+
+    /// Whether `inbox` has news of topics to give again, because the answer with it never reached this agent.
+    pub fn topics_were_lost(&self, me: &Agent) -> Res<bool> {
+        let Some(c) = &self.caller else { return Ok(false) };
+        let lost = json!(c.lost).to_string();
+        let sql = "SELECT EXISTS (SELECT 1 FROM given g WHERE agent_id=?1 AND what='topic'
+                     AND call IN (SELECT value FROM json_each(?2)) AND NOT EXISTS (
+                       SELECT 1 FROM given o WHERE o.agent_id=g.agent_id AND o.what='topic' AND o.id=g.id
+                       AND o.call NOT IN (SELECT value FROM json_each(?2))))";
+        Ok(self.db.query_row(sql, params![me.id, lost], |r| r.get(0))?)
     }
 
     /// Makes posts unread again whose answer never reached this agent. The news of topics is given again by `inbox`.

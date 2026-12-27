@@ -86,6 +86,7 @@ pub fn run(store: Store, port: u16, name: Option<&str>) -> Res<()> {
 pub fn run_from_app() -> Res<()> {
     app::catch_term();
     let Some(start) = app::start()? else { return Ok(()) };
+    caller::still(start.mac.as_ref(), caller::records()?.as_ref())?;
     let store =
         Store::open_for_the_app().map_err(|e| if e.is::<Refused>() { Exit(78, e.to_string()).into() } else { e })?;
     let port = start.listeners[0].local_addr()?.port();
@@ -93,10 +94,11 @@ pub fn run_from_app() -> Res<()> {
     site.trial = app::is_trial(&start.address);
     site.address = Some(start.address);
     site.changes = start.changes;
-    notify::set(&site.notices, start.changes && !site.trial);
-    notify::start(&site.notices, start.mac.as_ref());
     site.mac = start.mac;
-    site.note_mac();
+    // First, so that no session of this Mac is taken for one from afar.
+    site.look_at_the_role()?;
+    notify::set(&site.notices, start.changes && !site.trial);
+    notify::start(&site.notices, site.mac.as_ref());
     let (tx, rx) = channel();
     let ending = Ending::default();
     app::listen_to_the_app(&tx, &ending.begun)?;
@@ -342,8 +344,9 @@ impl Site {
             Event::Line(v) => {
                 if let Some(on) = v["changes"].as_bool() {
                     self.changes = on && !self.trial;
+                    // If this Mac has another role or id by now, the next request says so.
+                    let _ = self.look_at_the_role();
                     notify::set(&self.notices, self.changes);
-                    self.note_mac();
                 }
                 if let Some(ticket) = v["open"].as_str() {
                     self.open(ticket, tx);
@@ -383,6 +386,17 @@ impl Site {
             .any(|(k, v)| k == COOKIE && self.cookies.iter().any(|c| same(c, v)))
     }
 
+    /// This Mac as `mac.json` has it now. The start line's name is as old as this program, so it counts only without.
+    fn look_at_the_role(&mut self) -> Res<Option<Mac>> {
+        let own = (self.role)()?;
+        caller::still(self.mac.as_ref(), own.as_ref())?;
+        if own.is_some() && own != self.mac {
+            (self.mac, self.noted) = (own.clone(), false);
+        }
+        self.note_mac();
+        Ok(own)
+    }
+
     /// Tells the store that this Mac has the records, so that rows from before get the right one after a move. Not
     /// while changes are off: the store may still be put back. If it fails, the next request tries again.
     fn note_mac(&mut self) {
@@ -396,16 +410,20 @@ impl Site {
     fn answer(&mut self, head: &str, body: &str) -> Answer {
         // Who asks changes nothing here, because no change on this page is a sign-off. One that says it and cannot be
         // understood is refused all the same, and never taken for this Mac.
-        if let Err(e) = asked_by(head) {
+        let bad = |e| {
             let why = format!("the header {} does not say who is asking: {e}. Nothing was done", caller::HEADER);
-            return Answer::text("400 Bad Request", why);
-        }
-        match (self.role)() {
-            Ok(mac) => {
-                self.mac = self.mac.take().or(mac);
-                self.note_mac();
-            }
+            Answer::text("400 Bad Request", why)
+        };
+        let by = match asked_by(head) {
+            Ok(by) => by,
+            Err(e) => return bad(e),
+        };
+        let own = match self.look_at_the_role() {
+            Ok(own) => own,
             Err(e) => return Answer::text("503 Service Unavailable", e.to_string()),
+        };
+        if let Some(Err(e)) = by.map(|c| c.held_to(own.as_ref())) {
+            return bad(e);
         }
         let mut first = head.lines().next().unwrap_or("").split(' ');
         let (method, target) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
