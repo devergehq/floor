@@ -10,9 +10,10 @@ pub fn text(v: &Value, by: By) -> String {
     if let Some(c) = v["counts"].as_object() {
         let c = |k: &str| &c[k];
         out.push(format!(
-            "{}/{}: wrote {}, was sent {} in {} notices, found {} useful",
+            "{}/{}{}: wrote {}, was sent {} in {} notices, found {} useful",
             t(v, "project"),
             t(v, "area"),
+            on(v),
             c("posts"),
             c("sent"),
             c("notices"),
@@ -42,9 +43,10 @@ pub fn text(v: &Value, by: By) -> String {
         }
         out.extend(rows.iter().map(|r| match key {
             "agents" => format!(
-                "{}/{}  last seen {} UTC  follows {}",
+                "{}/{}{}  last seen {} UTC  follows {}",
                 t(r, "project"),
                 t(r, "area"),
+                on(r),
                 t(r, "seen_at"),
                 t(r, "follows")
             ),
@@ -68,9 +70,14 @@ fn t<'a>(r: &'a Value, k: &str) -> &'a str {
     r[k].as_str().unwrap_or("")
 }
 
+/// ` on Laptop`, or nothing where only one Mac is known.
+fn on(r: &Value) -> String {
+    r["mac"].as_str().map_or_else(String::new, |m| format!(" on {m}"))
+}
+
 fn entry(r: &Value, max: usize, by: By) -> String {
-    let mut l =
-        format!("#{} {} · {}/{} · {} UTC", r["id"], t(r, "kind"), t(r, "project"), t(r, "area"), t(r, "created_at"));
+    let who = format!("{}/{}{}", t(r, "project"), t(r, "area"), on(r));
+    let mut l = format!("#{} {} · {who} · {} UTC", r["id"], t(r, "kind"), t(r, "created_at"));
     for (k, label) in [
         ("topic", "in "),
         ("item", ""),

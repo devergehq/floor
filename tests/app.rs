@@ -12,12 +12,19 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const MS: Duration = Duration::from_millis(1);
-const VERSION: i64 = 6;
+const VERSION: i64 = 7;
 
 fn floor(dir: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_floor"));
-    c.current_dir(dir).env("FLOOR_DB", dir.join("f.db")).env("FLOOR_AGENT", "me").args(args);
-    for v in ["CLAUDE_CODE_SESSION_ID", "MILLRYTE_LOCK_FD", "MILLRYTE_SWAPS", "MILLRYTE_SAFE_MODE", "MILLRYTE_HOME"] {
+    c.current_dir(dir).env("HOME", dir).env("FLOOR_DB", dir.join("f.db")).env("FLOOR_AGENT", "me").args(args);
+    for v in [
+        "CLAUDE_CODE_SESSION_ID",
+        "MILLRYTE_LOCK_FD",
+        "MILLRYTE_SWAPS",
+        "MILLRYTE_SAFE_MODE",
+        "MILLRYTE_HOME",
+        "MILLRYTE_CALLER",
+    ] {
         c.env_remove(v);
     }
     c

@@ -29,7 +29,7 @@ impl Seed {
     fn cmd(&self, first: &str) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_floor"));
         c.current_dir(self.0.path()).env("FLOOR_DB", self.db()).env("FLOOR_AGENT", "bot").arg(first);
-        c.env_remove("CLAUDE_CODE_SESSION_ID");
+        c.env("HOME", self.0.path()).env_remove("CLAUDE_CODE_SESSION_ID").env_remove("MILLRYTE_CALLER");
         c
     }
     /// Post #1 and the change #2 come from `ui`, and `bot` was told of the change.

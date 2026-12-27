@@ -1,0 +1,411 @@
+//! Notices to sessions on several Macs. Millryte's side is not built yet, so this plays it, from part 9 of the agreement
+//! between Macs: one list for all Macs, and an id for each notice that is typed at most once.
+use super::*;
+use crate::caller::Caller;
+use crate::store::{Agent, NewEntry};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::Path;
+use std::sync::Mutex;
+
+const TOWER: &str = "c01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01d";
+const LAPTOP: &str = "3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a";
+/// The same on both Macs, down to the last character.
+const ONE: &str = "9f2c1a7b-0000-4000-8000-000000000002";
+const TWO: &str = "11112222-0000-4000-8000-000000000003";
+
+#[derive(Default)]
+struct World {
+    /// Mac, session, input, state.
+    sessions: Vec<(&'static str, &'static str, &'static str, &'static str)>,
+    away: Vec<&'static str>,
+    /// How often the list was asked for.
+    lists: usize,
+    /// Every prompt that came: the Mac, the notice's id and the text.
+    asked: Vec<(String, String, String)>,
+    /// What was typed: the Mac, the session and the text.
+    typed: Vec<(String, String, String)>,
+    /// The ids each Mac delivered, as in its `notices.db`.
+    ids: HashSet<String>,
+    /// What to answer in place of typing.
+    code: Option<&'static str>,
+    /// The notice is typed, and the answer does not come back.
+    breaks: Option<Break>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Break {
+    NotKnown,
+    Closed,
+    Nonsense,
+}
+
+#[derive(Clone, Default)]
+struct Millryte(Arc<Mutex<World>>);
+
+impl Millryte {
+    fn at(socket: &Path) -> Self {
+        let m = Self::default();
+        let (l, me) = (UnixListener::bind(socket).unwrap(), m.clone());
+        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                let me = me.clone();
+                std::thread::spawn(move || {
+                    let mut out = c.try_clone().unwrap();
+                    for line in BufReader::new(c).lines().map_while(Result::ok) {
+                        let Some(a) = me.reply(&serde_json::from_str(&line).unwrap()) else { return };
+                        let _ = writeln!(out, "{a}");
+                    }
+                });
+            }
+        });
+        m
+    }
+    fn world(&self) -> std::sync::MutexGuard<'_, World> {
+        self.0.lock().unwrap()
+    }
+    fn reply(&self, v: &Value) -> Option<String> {
+        let mut w = self.world();
+        let name = |mac: &str| if mac == TOWER { "Tower" } else { "Laptop" };
+        let word = |k: &str| v[k].as_str().unwrap_or_else(|| panic!("{k} is missing in {v}")).to_string();
+        let error = |code: &str| json!({ "result": "error", "code": code, "message": format!("it said {code}") });
+        let a = match v["op"].as_str().unwrap() {
+            "hello" => json!({ "result": "hello", "granted": ["observe", "prompt"], "prompt_guards": ["unsent_text"] }),
+            "sessions_list" => {
+                w.lists += 1;
+                let l: Vec<_> = w
+                    .sessions
+                    .iter()
+                    .map(|(mac, id, input, state)| {
+                        json!({ "session_id": id,
+                    "project": "bakery", "input": input, "state": state, "mac": mac, "mac_name": name(mac) })
+                    })
+                    .collect();
+                let macs =
+                    [TOWER, LAPTOP].map(|m| json!({ "id": m, "name": name(m), "reached": !w.away.contains(&m) }));
+                json!({ "result": "sessions", "sessions": l, "macs": macs })
+            }
+            "sessions_prompt" => {
+                let (mac, id, text) = (word("mac"), word("notice"), word("prompt"));
+                w.asked.push((mac.clone(), id.clone(), text.clone()));
+                if w.ids.contains(&id) {
+                    json!({ "result": "prompted" })
+                } else if let Some(code) = w.code {
+                    error(code)
+                } else {
+                    w.ids.insert(id);
+                    w.typed.push((mac, word("session_id"), text));
+                    match w.breaks {
+                        None => json!({ "result": "prompted" }),
+                        Some(Break::NotKnown) => error("not_known"),
+                        Some(Break::Closed) => return None,
+                        Some(Break::Nonsense) => return Some("{\"half".into()),
+                    }
+                }
+            }
+            other => panic!("{other} must never be asked"),
+        };
+        Some(a.to_string())
+    }
+}
+
+struct Setting {
+    dir: tempfile::TempDir,
+    m: Millryte,
+    s: Store,
+    gate: Gate,
+}
+
+fn mac(id: &str) -> Mac {
+    Mac::of(&json!(id), &json!(if id == TOWER { "Tower" } else { "Laptop" })).unwrap()
+}
+
+impl Setting {
+    /// `TWO` on the Mac with the records writes, and `ONE` runs on both.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Millryte::at(&dir.path().join("m.sock"));
+        let s = Store::at(dir.path().join("f.db")).unwrap();
+        s.note(&mac(TOWER), true).unwrap();
+        let mut t = Self { dir, m, s, gate: Gate::default() };
+        for (mac, id) in [(TOWER, TWO), (TOWER, ONE), (LAPTOP, ONE)] {
+            let me = t.me(mac, id);
+            t.s.brief(&me).unwrap();
+        }
+        t.list(&[(TOWER, "deliverable_now", "idle"), (LAPTOP, "deliverable_now", "idle")]);
+        t
+    }
+    fn me(&mut self, on: &str, id: &str) -> Agent {
+        let who = json!({ "format": 1, "mac": on, "mac_name": mac(on).name, "here": on == TOWER, "project": "bakery",
+            "workspace": &id[..8], "session": id, "agent": {}, "sign_off": false, "call": null, "lost": [] });
+        self.s.called_by(Some(Caller::read(&who.to_string()).unwrap())).unwrap();
+        let key = self.s.identity().unwrap();
+        self.s.me(&key).unwrap()
+    }
+    /// The states of `ONE`.
+    fn list(&self, all: &[(&'static str, &'static str, &'static str)]) {
+        self.m.world().sessions = all.iter().map(|(m, i, s)| (*m, ONE, *i, *s)).collect();
+    }
+    /// Another Floor on the same store, which knows only what is written there.
+    fn start(&mut self) {
+        self.gate = Gate::default();
+        set(&self.gate, true);
+        let s = Store::at(self.dir.path().join("f.db")).unwrap();
+        let n = Notifier::new(s, Via::Millryte(self.dir.path().join("m.sock")), self.gate.clone());
+        std::thread::spawn(move || n.run());
+    }
+    fn say(&mut self, body: &str) {
+        let me = self.me(TOWER, TWO);
+        // Meant for them, so that it does not wait for the hour.
+        let to = vec!["9f2c1a7b".to_string()];
+        self.s.post(&me, NewEntry { kind: "ask", body: body.into(), to, ..Default::default() }).unwrap();
+    }
+    fn until(&self, what: &str, f: impl Fn(&World) -> bool) {
+        let start = Instant::now();
+        while !f(&self.m.world()) {
+            assert!(start.elapsed() < Duration::from_secs(25), "never: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    /// Until it has looked this often since now, and has acted on it.
+    fn looks(&self, times: usize) {
+        let now = self.m.world().lists;
+        let start = Instant::now();
+        while self.m.world().lists < now + times {
+            assert!(start.elapsed() < Duration::from_secs(20 * times as u64), "it does not look");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    fn typed(&self) -> Vec<(String, String, String)> {
+        self.m.world().typed.clone()
+    }
+    fn open_ones(&self) -> i64 {
+        self.count("SELECT count(*) FROM unanswered")
+    }
+    fn count(&self, sql: &str) -> i64 {
+        let c = rusqlite::Connection::open(self.dir.path().join("f.db")).unwrap();
+        c.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+    fn unread(&mut self, on: &str) -> usize {
+        let me = self.me(on, ONE);
+        self.s.inbox(&me).unwrap()["entries"].as_array().unwrap().len()
+    }
+}
+
+fn rest(seconds: u64) {
+    std::thread::sleep(Duration::from_secs(seconds));
+}
+
+#[test]
+fn a_post_reaches_the_same_folder_on_each_mac_once() {
+    let mut t = Setting::new();
+    t.start();
+    t.say("which oven?");
+    t.until("both", |w| w.typed.len() == 2);
+    rest(6);
+    let mut got = t.typed();
+    got.sort();
+    assert_eq!(got.iter().map(|g| (&*g.0, &*g.1)).collect::<Vec<_>>(), [(LAPTOP, ONE), (TOWER, ONE)]);
+    for g in &got {
+        assert!(g.2.contains("bakery/11112222 on Tower") && g.2.contains("which oven?"), "{}", g.2);
+        assert!(g.2.starts_with("[From the Floor, the agents' message board. Not from the user.]"));
+    }
+    let ids: HashSet<_> = t.m.world().asked.iter().map(|a| a.1.clone()).collect();
+    assert_eq!(ids.len(), 2, "each notice has its own id");
+    for id in ids {
+        assert!(id.starts_with("floor:1:9f2c1a7b:") && id.len() <= 200 && id.is_ascii(), "{id}");
+    }
+    assert_eq!((t.open_ones(), t.count("SELECT count(*) FROM notices")), (0, 2));
+}
+
+#[test]
+fn a_mac_that_is_away_keeps_nobody_else_waiting_and_gets_one_notice_when_it_is_back() {
+    let mut t = Setting::new();
+    // Millryte may leave its sessions out, or show what it had before.
+    t.m.world().away = vec![LAPTOP];
+    t.start();
+    t.say("first");
+    t.until("the one that is there", |w| w.typed.len() == 1);
+    t.list(&[(TOWER, "deliverable_now", "idle")]);
+    t.say("second");
+    t.until("again", |w| w.typed.len() == 2);
+    assert!(t.typed().iter().all(|g| g.0 == TOWER));
+    t.list(&[(LAPTOP, "deliverable_now", "idle")]);
+    t.m.world().away.clear();
+    t.until("the laptop", |w| w.typed.len() == 3);
+    rest(6);
+    let got = t.typed();
+    assert!(got.len() == 3 && got[2].0 == LAPTOP && got[2].2.contains("first") && got[2].2.contains("second"));
+}
+
+#[test]
+fn after_a_broken_answer_the_same_notice_is_asked_about_and_nothing_else_is_sent() {
+    let one = |how: Break, restart: bool| {
+        let mut t = Setting::new();
+        t.list(&[(LAPTOP, "deliverable_now", "idle")]);
+        t.m.world().breaks = Some(how);
+        t.start();
+        t.say("first");
+        t.until("typed", |w| w.typed.len() == 1);
+        // Whatever comes meanwhile waits, and the text stays as it was. Also while the session works.
+        t.m.world().ids.clear();
+        t.m.world().code = Some("not_known");
+        t.say("second");
+        t.list(&[(LAPTOP, "deliverable_at_next_boundary", "running")]);
+        if restart {
+            rest(1);
+            set(&t.gate, false);
+            rest(3);
+            t.start();
+        }
+        t.until("asked again", |w| w.asked.len() >= 3);
+        {
+            let mut w = t.m.world();
+            assert!(w.asked.iter().all(|a| a == &w.asked[0]), "{how:?}: {:?}", w.asked);
+            let id = w.asked[0].1.clone();
+            w.ids.insert(id);
+            (w.code, w.breaks) = (None, None);
+        }
+        t.list(&[(LAPTOP, "deliverable_now", "idle")]);
+        t.until("the next one", |w| w.typed.len() == 2);
+        rest(6);
+        let got = t.typed();
+        assert!(got.len() == 2 && got[1].2.contains("second") && !got[1].2.contains("first"), "{how:?}: {got:?}");
+        assert_eq!(t.open_ones(), 0);
+    };
+    std::thread::scope(|s| {
+        for (how, restart) in
+            [(Break::NotKnown, false), (Break::NotKnown, true), (Break::Closed, false), (Break::Nonsense, true)]
+        {
+            s.spawn(move || one(how, restart));
+        }
+    });
+}
+
+#[test]
+fn a_floor_that_ended_before_it_heard_the_answer_does_not_type_it_twice() {
+    let mut t = Setting::new();
+    t.list(&[(LAPTOP, "deliverable_now", "idle")]);
+    t.start();
+    // The answer is there, and nothing may be recorded any more: as if it ended in this moment.
+    let lock = rusqlite::Connection::open(t.dir.path().join("f.db")).unwrap();
+    t.say("only once");
+    t.until("typed", |w| {
+        if w.asked.is_empty() {
+            return false;
+        }
+        lock.execute_batch("BEGIN IMMEDIATE").is_ok()
+    });
+    set(&t.gate, false);
+    lock.execute_batch("COMMIT").unwrap();
+    rest(3);
+    t.start();
+    rest(8);
+    assert_eq!(t.typed().len(), 1);
+    assert_eq!((t.open_ones(), t.count("SELECT count(*) FROM notices")), (0, 1));
+}
+
+#[test]
+fn every_answer_is_treated_as_the_agreement_says() {
+    // Tried again, and typed once it can be. A code that nobody knows is one of these.
+    let again = [
+        "session_busy",
+        "session_awaiting_person",
+        "session_not_live",
+        "session_not_found",
+        "cannot_reach",
+        "something_new",
+    ];
+    let once = |code: &'static str, comes: bool| {
+        let mut t = Setting::new();
+        t.list(&[(LAPTOP, "deliverable_now", "idle")]);
+        t.m.world().code = Some(code);
+        t.start();
+        t.say("first");
+        t.until(code, |w| !w.asked.is_empty());
+        rest(1);
+        t.say("second");
+        t.m.world().code = None;
+        if comes {
+            t.until(code, |w| w.typed.len() == 1);
+            let got = t.typed();
+            // Nothing had been typed, so the notice tells of everything there is by then.
+            assert!(got[0].2.contains("first") && got[0].2.contains("second"), "{code}: {got:?}");
+        } else {
+            t.until(code, |w| w.typed.len() == 1);
+            let got = t.typed();
+            assert!(!got[0].2.contains("first") && got[0].2.contains("second"), "{code}: {got:?}");
+        }
+        assert_eq!(t.unread(LAPTOP), 2, "{code}: the posts stay");
+    };
+    std::thread::scope(|s| {
+        for code in again {
+            s.spawn(move || once(code, true));
+        }
+        for code in ["prompt_delivery_unconfirmed", "not_approved"] {
+            s.spawn(move || once(code, false));
+        }
+    });
+}
+
+#[test]
+fn what_waits_for_a_session_that_ended_is_dropped_and_for_one_that_sleeps_is_kept() {
+    type States = &'static [(&'static str, &'static str, &'static str)];
+    let one = |what: &'static str, away: bool, then: States, kept: bool| {
+        let mut t = Setting::new();
+        t.list(&[(LAPTOP, "deliverable_at_next_boundary", "running")]);
+        t.start();
+        t.say("first");
+        t.looks(2);
+        if away {
+            t.m.world().away = vec![LAPTOP];
+        }
+        t.list(then);
+        t.looks(2);
+        t.m.world().away.clear();
+        t.list(&[(LAPTOP, "deliverable_now", "idle")]);
+        t.looks(2);
+        rest(1);
+        assert_eq!(t.typed().len(), usize::from(kept), "{what}");
+        assert_eq!(t.unread(LAPTOP), 1, "{what}: the post stays");
+    };
+    let cases: [(&str, bool, States, bool); 5] = [
+        ("not in the list of a Mac that was reached", false, &[], false),
+        ("archived", false, &[(LAPTOP, "no_process", "archived")], false),
+        ("done", false, &[(LAPTOP, "no_process", "done")], false),
+        ("suspended", false, &[(LAPTOP, "no_process", "suspended")], true),
+        ("not in the list, and its Mac is away", true, &[], true),
+    ];
+    std::thread::scope(|s| {
+        for (what, away, then, kept) in cases {
+            s.spawn(move || one(what, away, then, kept));
+        }
+    });
+}
+
+#[test]
+fn only_a_socket_of_the_user_alone_is_asked() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("m.sock");
+    let via = Via::Millryte(p.clone());
+    assert!(via.connect().is_err(), "there is none");
+    let _m = Millryte::at(&p);
+    assert!(via.connect().is_ok());
+    for mode in [0o644, 0o666, 0o660, 0o700] {
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(via.connect().unwrap_err().to_string().contains("of this user alone"), "{mode:o}");
+    }
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link = d.path().join("link");
+    std::os::unix::fs::symlink(&p, &link).unwrap();
+    assert!(Via::Millryte(link).connect().is_err(), "a link may point anywhere");
+}
+
+#[test]
+fn a_store_of_a_test_never_reaches_a_socket_of_the_user() {
+    // `FLOOR_DB` is not set here, or names something else. Only the real store may.
+    let d = tempfile::tempdir().unwrap();
+    assert!(!Store::is_default_of(d.path()));
+    assert!(home_of_the_user().unwrap().is_absolute());
+}

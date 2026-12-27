@@ -14,7 +14,7 @@ pub fn safe_mode() -> bool {
 }
 
 /// Only a copy may be pointed at another folder.
-fn home() -> Option<PathBuf> {
+pub fn home() -> Option<PathBuf> {
     let moved = std::env::var_os("MILLRYTE_HOME").filter(|v| safe_mode() && !v.is_empty());
     moved.map(PathBuf::from).or_else(|| Some(std::env::home_dir()?.join(".millryte")))
 }
