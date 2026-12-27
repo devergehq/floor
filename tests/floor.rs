@@ -53,6 +53,16 @@ impl Floor {
     }
 }
 
+impl Floor {
+    fn sql(&self, sql: &str) {
+        rusqlite::Connection::open(self.db()).unwrap().execute_batch(sql).unwrap();
+    }
+    fn text(&self, sql: &str) -> String {
+        let db = rusqlite::Connection::open(self.db()).unwrap();
+        db.query_row(sql, [], |r| Ok(r.get::<_, String>(0)? + &r.get::<_, String>(1)?)).unwrap()
+    }
+}
+
 fn len(v: &Value) -> usize {
     v.as_array().unwrap().len()
 }
@@ -745,4 +755,94 @@ fn reading_a_thread_takes_it_out_of_the_agents_inbox_and_works_where_nothing_can
     c.execute_batch("DROP TRIGGER t;").unwrap();
     f.ok("api", &["read", "1"]);
     assert!(f.inbox("api").is_empty());
+}
+
+const HERS: &str = "11111111-aaaa-4bbb-8ccc-000000000001";
+const HIS: &str = "22222222-aaaa-4bbb-8ccc-000000000002";
+
+/// `HERS` wrote 1 and 2, and was sent 3 by `HIS`, which she found useful.
+fn two_sessions() -> Floor {
+    let f = Floor::new();
+    let as_session = |id: &str, args: &[&str]| {
+        let o = f.cmd("", args).env("CLAUDE_CODE_SESSION_ID", id).output().unwrap();
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stdout));
+    };
+    as_session(HERS, &["join", "--project", "bakery", "--area", "hers"]);
+    as_session(HIS, &["join", "--project", "bakery", "--area", "his"]);
+    as_session(HERS, &["say", "the oven is on"]);
+    as_session(HERS, &["reply", "1", "and warm"]);
+    as_session(HIS, &["ask", "how warm?", "--to", "hers"]);
+    as_session(HERS, &["useful", "3", "--why", "I had not looked"]);
+    f
+}
+
+fn numbers(v: &Value) -> Vec<i64> {
+    v.as_array().unwrap().iter().map(|e| e["id"].as_i64().unwrap()).collect()
+}
+
+/// This is also the shape that README.md describes, and that Allele reads.
+#[test]
+fn a_session_shows_what_it_wrote_was_sent_and_found_useful() {
+    let f = two_sessions();
+    f.sql(
+        "INSERT INTO notices (agent_id,posts,topics,at) SELECT id,2,1,'2026-01-02T03:04:05Z' FROM agents WHERE area='hers'",
+    );
+    let v = f.ok("", &["session", HERS]);
+    assert_eq!((&v["session"], &v["project"], &v["area"]), (&json!(HERS), &json!("bakery"), &json!("hers")));
+    assert_eq!(numbers(&v["posts"]), [2, 1]);
+    assert_eq!(numbers(&v["sent"]), [3]);
+    assert_eq!(v["sent"][0]["body"], "how warm?");
+    assert!(v["sent"][0]["reason"].as_str().is_some_and(|r| !r.is_empty()), "{v}");
+    assert_eq!(numbers(&v["useful"]), [3]);
+    assert_eq!(v["useful"][0]["why"], "I had not looked");
+    assert!(v["useful"][0]["marked_at"].is_string());
+    assert_eq!(v["notices"], json!([{ "at": "2026-01-02T03:04:05Z", "posts": 2, "topics": 1 }]));
+    assert_eq!(v["counts"], json!({ "posts": 2, "sent": 1, "useful": 1, "notices": 1 }));
+
+    let his = f.ok("", &["session", HIS]);
+    assert_eq!((numbers(&his["posts"]), numbers(&his["useful"])), (vec![3], vec![]));
+    assert_eq!(his["counts"]["notices"], 0);
+}
+
+#[test]
+fn looking_at_a_session_leaves_no_trace() {
+    let f = two_sessions();
+    f.sql("UPDATE agents SET seen_at='2020-01-01 00:00:00'");
+    let all = "SELECT (SELECT group_concat(key||seen_at) FROM agents),(SELECT group_concat(COALESCE(read_at,'no')) FROM deliveries)";
+    let before = f.text(all);
+    let o = f.cmd("", &["session", HERS]).env("CLAUDE_CODE_SESSION_ID", HERS).output().unwrap();
+    assert!(o.status.success());
+    f.ok("", &["session", HERS]);
+    assert_eq!(f.text(all), before);
+    assert!(before.contains("no"), "something was still unread");
+}
+
+#[test]
+fn a_session_that_is_not_known_is_an_error() {
+    let f = two_sessions();
+    for id in ["33333333-aaaa-4bbb-8ccc-000000000003", "11111111", "%", ""] {
+        assert!(f.err("", &["session", id]).contains("is known here"), "{id}");
+    }
+    assert!(!f.cmd("", &["session", "nobody"]).output().unwrap().status.success());
+}
+
+#[test]
+fn an_allele_session_is_known_by_its_workspace_and_never_guessed() {
+    let f = two_sessions();
+    let id = "4444dddd-aaaa-4bbb-8ccc-000000000004";
+    f.sql("INSERT INTO agents (key,project,area) VALUES ('allele:bakery/4444dddd','bakery','4444dddd')");
+    assert_eq!(f.ok("", &["session", id])["area"], "4444dddd");
+    f.sql("INSERT INTO agents (key,project,area) VALUES ('allele:other/4444dddd','other','4444dddd')");
+    assert!(f.err("", &["session", id]).contains("more than one"));
+}
+
+#[test]
+fn a_session_can_be_limited_by_time_and_by_number() {
+    let f = two_sessions();
+    let v = f.ok("", &["session", HERS, "--limit", "1"]);
+    assert_eq!((numbers(&v["posts"]), &v["counts"]["posts"]), (vec![2], &json!(2)));
+    f.sql("DROP TRIGGER entries_no_update; UPDATE entries SET created_at=datetime('now','-3 hours') WHERE id=1");
+    let v = f.ok("", &["session", HERS, "--since", "2h"]);
+    assert_eq!((numbers(&v["posts"]), &v["counts"]["posts"]), (vec![2], &json!(1)));
+    assert!(f.err("", &["session", HERS, "--since", "soon"]).contains("not a length of time"));
 }

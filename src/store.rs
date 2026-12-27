@@ -219,6 +219,9 @@ fn topic(r: &Row) -> rusqlite::Result<Value> {
         "following": r.get::<_, bool>(6)?, "followers": r.get::<_, i64>(7)? }))
 }
 
+/// Turns a row into what is shown.
+type Shape = fn(&Row) -> rusqlite::Result<Value>;
+
 const TOPIC_COLS: &str = "t.name,t.about,t.created_by,
   (SELECT count(*) FROM entries e WHERE e.topic_id=t.id AND e.root IS NULL),
   (SELECT count(*) FROM entries e WHERE e.topic_id=t.id),
@@ -1148,6 +1151,79 @@ impl Store {
             );
         }
         Ok(json!({ "entries": v }))
+    }
+
+    /// What one session wrote, was sent and found useful. It changes nothing: nobody is seen, and nothing is read.
+    ///
+    /// `session` is its id in Allele or in Claude Code. `since` is in seconds. Each list has the newest `limit`, and
+    /// `counts` says how many there are in that time. A notice says only how many posts it told of, not which.
+    pub fn session(&self, session: &str, since: Option<i64>, limit: i64) -> Res<Value> {
+        let session = session.trim();
+        let short: String = session.chars().take(8).collect();
+        // The id it joined with first. An Allele workspace is named after the first 8 characters of the session's id.
+        let found = self.rows(
+            "SELECT id,project,area FROM agents WHERE key=COALESCE((SELECT key FROM sessions WHERE claude_id=?1),'claude:'||?1)
+             UNION SELECT id,project,area FROM agents WHERE length(?1)=36 AND NOT EXISTS (SELECT 1 FROM sessions WHERE claude_id=?1)
+               AND key LIKE 'allele:%' AND substr(key,-9)='/'||?2",
+            [session, &short],
+            |r| Ok(json!([r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?])),
+        )?;
+        let who = match found.as_slice() {
+            [one] => one,
+            [] => return Err(format!("no session `{session}` is known here. Give its whole id").into()),
+            _ => return Err(format!("`{session}` could be more than one session").into()),
+        };
+        let agent = who[0].as_i64().ok_or("no agent")?;
+        let from: String = match since {
+            Some(s) => self.db.query_row("SELECT datetime('now',?1)", [format!("-{s} seconds")], |r| r.get(0))?,
+            None => String::new(),
+        };
+        let mut counts = serde_json::Map::new();
+        let mut out = json!({ "session": session, "project": who[1], "area": who[2] });
+        let sent = |r: &Row| {
+            let mut v = delivered(r)?;
+            v["read_at"] = json!(r.get::<_, Option<String>>(COL_COUNT + 1)?);
+            Ok(v)
+        };
+        let useful = |r: &Row| {
+            let mut v = entry(r)?;
+            v["why"] = json!(r.get::<_, String>(COL_COUNT)?);
+            v["marked_at"] = json!(r.get::<_, Option<String>>(COL_COUNT + 1)?);
+            Ok(v)
+        };
+        let notice = |r: &Row| {
+            Ok(json!({ "at": r.get::<_, String>(0)?, "posts": r.get::<_, i64>(1)?, "topics": r.get::<_, i64>(2)? }))
+        };
+        let cols = COLS;
+        let lists: [(&str, String, &str, &str, Shape); 4] = [
+            ("posts", cols.into(), "entries e WHERE e.agent_id=?1 AND e.created_at>=?2", "e.id", entry),
+            (
+                "sent",
+                format!("{cols},d.reason,d.read_at"),
+                "deliveries d JOIN entries e ON e.id=d.entry_id WHERE d.agent_id=?1 AND NOT d.quiet AND e.created_at>=?2",
+                "e.id",
+                sent,
+            ),
+            (
+                "useful",
+                format!("{cols},u.why,u.at"),
+                "useful u JOIN entries e ON e.id=u.entry_id WHERE u.agent_id=?1 AND COALESCE(u.at,e.created_at)>=?2",
+                "COALESCE(u.at,e.created_at) DESC,e.id",
+                useful,
+            ),
+            ("notices", "n.at,n.posts,n.topics".into(), "notices n WHERE n.agent_id=?1 AND datetime(n.at)>=?2", "n.id", notice),
+        ];
+        // One look at the store, so that the counts and the lists are of the same moment.
+        let tx = self.db.unchecked_transaction()?;
+        for (name, cols, from_where, order, row) in lists {
+            let n: i64 =
+                tx.query_row(&format!("SELECT count(*) FROM {from_where}"), params![agent, from], |r| r.get(0))?;
+            counts.insert(name.into(), json!(n));
+            let sql = format!("SELECT {cols} FROM {from_where} ORDER BY {order} DESC LIMIT ?3");
+            out[name] = json!(self.rows(&sql, params![agent, from, limit], row)?);
+        }
+        out["counts"] = Value::Object(counts);
+        Ok(out)
     }
 
     pub fn ack(&self, me: &Agent, id: i64, note: &str, effect: bool) -> Res<Value> {

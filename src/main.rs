@@ -184,6 +184,17 @@ enum Cmd {
         #[arg(long = "in", conflicts_with = "since")]
         wait_for: Option<String>,
     },
+    /// What one session wrote, was sent and found useful. It marks nothing as read
+    Session {
+        /// Its whole id, from Allele or Claude Code
+        id: String,
+        /// How far back: 30m, 2h, 7d. Left out, everything
+        #[arg(long)]
+        since: Option<String>,
+        /// The newest this many of each kind
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(i64).range(0..=1000))]
+        limit: i64,
+    },
     /// Whether the Floor tells sessions what is new, or switch that on or off. For the user, or on the user's word
     Notices {
         #[arg(value_parser = ["on", "off"])]
@@ -252,6 +263,10 @@ fn run(cli: Cli, lock: Option<&Lock>) -> Res<()> {
         Cmd::Freeze { project } => return show(j, s.freeze(project.as_deref(), true)?),
         Cmd::Thaw { project } => return show(j, s.freeze(project.as_deref(), false)?),
         Cmd::Notices { turn } => return show(j, s.notices(turn.as_deref().map(|t| t == "on"))?),
+        Cmd::Session { id, since, limit } => {
+            let since = since.as_deref().map(store::seconds).transpose()?;
+            return show(j, s.session(id, since, *limit)?);
+        }
         Cmd::Who { project } => return show(j, s.who(project.as_deref())?),
         Cmd::Read { id } => return show(j, s.read(*id, s.surely_an_agent().as_deref())?),
         Cmd::Search { text } => return show(j, s.search(text)?),
