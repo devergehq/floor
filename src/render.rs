@@ -7,6 +7,18 @@ pub fn text(v: &Value, by: By) -> String {
     if let Some(m) = v["message"].as_str() {
         out.push(m.to_string());
     }
+    if let Some(c) = v["counts"].as_object() {
+        let c = |k: &str| &c[k];
+        out.push(format!(
+            "{}/{}: wrote {}, was sent {} in {} notices, found {} useful",
+            t(v, "project"),
+            t(v, "area"),
+            c("posts"),
+            c("sent"),
+            c("notices"),
+            c("useful")
+        ));
+    }
     if let Some(o) = v["stats"].as_object() {
         out.extend(o.iter().map(|(k, n)| format!("{k:<36}{n}")));
     }
@@ -16,6 +28,9 @@ pub fn text(v: &Value, by: By) -> String {
         ("topics", "TOPICS (* you follow)"),
         ("threads", "RECENT THREADS, latest activity first. The time is when a thread began"),
         ("entries", ""),
+        ("posts", "WROTE, newest first"),
+        ("sent", "WAS SENT, newest first"),
+        ("useful", "FOUND USEFUL, newest first"),
         ("agents", ""),
     ] {
         let Some(rows) = v[key].as_array() else { continue };
@@ -42,7 +57,7 @@ pub fn text(v: &Value, by: By) -> String {
                 r["posts"],
                 r["followers"]
             ),
-            "threads" => entry(r, 240, by),
+            "threads" | "posts" | "sent" | "useful" => entry(r, 240, by),
             _ => entry(r, usize::MAX, by),
         }));
     }
@@ -56,9 +71,14 @@ fn t<'a>(r: &'a Value, k: &str) -> &'a str {
 fn entry(r: &Value, max: usize, by: By) -> String {
     let mut l =
         format!("#{} {} · {}/{} · {} UTC", r["id"], t(r, "kind"), t(r, "project"), t(r, "area"), t(r, "created_at"));
-    for (k, label) in
-        [("topic", "in "), ("item", ""), ("supersedes", "replaces "), ("reason", "why you: "), ("closed", "")]
-    {
+    for (k, label) in [
+        ("topic", "in "),
+        ("item", ""),
+        ("supersedes", "replaces "),
+        ("reason", "why you: "),
+        ("why", "useful: "),
+        ("closed", ""),
+    ] {
         if !t(r, k).is_empty() {
             l += &format!(" · {label}{}", t(r, k));
         }
