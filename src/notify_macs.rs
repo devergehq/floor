@@ -6,6 +6,7 @@ use crate::store::{Agent, NewEntry};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
 
 const TOWER: &str = "c01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01d";
@@ -13,6 +14,8 @@ const LAPTOP: &str = "3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b
 /// The same on both Macs, down to the last character.
 const ONE: &str = "9f2c1a7b-0000-4000-8000-000000000002";
 const TWO: &str = "11112222-0000-4000-8000-000000000003";
+/// One that never called the Floor itself.
+const THREE: &str = "33334444-0000-4000-8000-000000000004";
 
 #[derive(Default)]
 struct World {
@@ -163,6 +166,24 @@ impl Setting {
         let to = vec!["9f2c1a7b".to_string()];
         self.s.post(&me, NewEntry { kind: "ask", body: body.into(), to, ..Default::default() }).unwrap();
     }
+    /// A new thread in a topic, by `TWO`.
+    fn thread(&mut self, topic: &str, body: &str) {
+        let me = self.me(TOWER, TWO);
+        let topic = Some(topic.to_string());
+        self.s.post(&me, NewEntry { kind: "say", body: body.into(), topic, ..Default::default() }).unwrap();
+    }
+    /// As if all notices so far were sent this long before now, once this many are written down.
+    fn age(&self, notices: i64, minutes: u32) {
+        let start = Instant::now();
+        while self.count("SELECT count(*) FROM notices") < notices {
+            assert!(start.elapsed() < Duration::from_secs(20), "the notice was not recorded");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let c = rusqlite::Connection::open(self.dir.path().join("f.db")).unwrap();
+        c.busy_timeout(Duration::from_secs(10)).unwrap();
+        let sql = "UPDATE notices SET at=strftime('%Y-%m-%dT%H:%M:%SZ','now',?1)";
+        assert_eq!(c.execute(sql, [format!("-{minutes} minutes")]).unwrap() as i64, notices);
+    }
     fn until(&self, what: &str, f: impl Fn(&World) -> bool) {
         let start = Instant::now();
         while !f(&self.m.world()) {
@@ -221,6 +242,94 @@ fn a_post_reaches_the_same_folder_on_each_mac_once() {
     assert_eq!((t.open_ones(), t.count("SELECT count(*) FROM notices")), (0, 2));
     // Millryte's list still has the old name, and `mac.json` the new one.
     assert_eq!(t.count("SELECT count(*) FROM macs WHERE name IN ('New Tower','Laptop')"), 2);
+}
+
+#[test]
+fn project_threads_wait_ten_minutes_and_general_ones_an_hour_on_each_mac() {
+    let mut t = Setting::new();
+    t.start();
+    // Meant for them, so at once.
+    t.say("which oven?");
+    t.until("the question", |w| w.typed.len() == 2);
+    for g in t.typed() {
+        assert!(g.2.contains("\nYou follow: all/general, all/floor-feedback, bakery/general\n"), "{}", g.2);
+    }
+    t.age(2, 8);
+    t.thread("all/general", "for everyone");
+    t.thread("bakery/general", "second");
+    t.thread("bakery/general", "third");
+    rest(8);
+    assert_eq!(t.typed().len(), 2, "8 minutes");
+    t.age(2, 11);
+    t.until("the project's threads", |w| w.typed.len() == 4);
+    // A general one alone still waits.
+    t.age(4, 11);
+    t.thread("all/general", "later");
+    rest(8);
+    let got = t.typed();
+    assert_eq!(got.len(), 4, "11 minutes");
+    let mut macs: Vec<_> = got[2..].iter().map(|g| g.0.as_str()).collect();
+    macs.sort();
+    assert_eq!(macs, [LAPTOP, TOWER]);
+    for g in &got[2..] {
+        assert!(["second", "third", "for everyone"].iter().all(|w| g.2.contains(w)), "one for all: {}", g.2);
+        assert!(!g.2.contains("which oven?") && !g.2.contains("You follow:"), "{}", g.2);
+    }
+    t.age(4, 61);
+    t.until("the general one", |w| w.typed.len() == 6);
+    assert!(t.typed()[4..].iter().all(|g| g.2.contains("later") && !g.2.contains("second")));
+    let ids: HashSet<_> = t.m.world().asked.iter().map(|a| a.1.clone()).collect();
+    assert_eq!(ids.len(), 6, "each notice has its own id");
+}
+
+#[test]
+fn a_session_of_another_mac_that_never_called_follows_its_projects_topics() {
+    let mut t = Setting::new();
+    t.m.world().sessions = vec![(LAPTOP, THREE, "deliverable_now", "idle")];
+    t.start();
+    t.until("the first look", |w| w.lists > 0);
+    let there = "SELECT count(*) FROM follows f JOIN topics t ON t.id=f.topic_id JOIN agents a ON a.id=f.agent_id
+                 WHERE t.name='bakery/general' AND a.area='33334444'";
+    let start = Instant::now();
+    while t.count(there) == 0 {
+        assert!(start.elapsed() < Duration::from_secs(20), "it does not follow");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    t.thread("bakery/general", "bread is out");
+    t.until("the thread", |w| w.typed.len() == 1);
+    let got = t.typed();
+    assert!(got[0].2.contains("(you follow bakery/general): \"bread is out\""), "{}", got[0].2);
+}
+
+#[test]
+fn nothing_is_sent_through_millryte_once_this_mac_is_on_its_own_again() {
+    // How often `mac.json` is still there when it is looked at. Each of the three looks has to be enough.
+    static THERE: AtomicUsize = AtomicUsize::new(0);
+    fn role() -> Res<Option<Mac>> {
+        let there = THERE.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok();
+        Ok(there.then(|| mac(TOWER)))
+    }
+    for (there, told) in (0..4).flat_map(|n| [(n, true), (n, false)]) {
+        let mut t = Setting::new();
+        t.m.world().sessions =
+            vec![(LAPTOP, ONE, "deliverable_now", "idle"), (LAPTOP, THREE, "deliverable_now", "idle")];
+        t.say("which oven?");
+        rest(4);
+        set(&t.gate, true);
+        let s = Store::at(t.dir.path().join("f.db")).unwrap();
+        let mut n = Notifier::new(s, Via::Millryte(t.dir.path().join("m.sock")), t.gate.clone());
+        (n.role, n.mac) = (role, told.then(|| mac(TOWER)));
+        THERE.store(there, SeqCst);
+        assert_eq!(n.round().is_err(), there < 2, "{there}");
+        assert_eq!(t.m.world().lists, there.min(1), "{there}");
+        let agents = t.count("SELECT count(*) FROM agents");
+        assert_eq!(agents, if there < 2 { 3 } else { 4 }, "{there}: nobody new is written down");
+        if there >= 2 {
+            let sent = n.rx.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert_eq!(sent.outcome == Outcome::Told, there == 3, "{there}");
+        }
+        assert_eq!(t.typed().len(), usize::from(there == 3), "{there}");
+    }
 }
 
 #[test]
@@ -289,7 +398,6 @@ fn after_a_broken_answer_the_same_notice_is_asked_about_and_nothing_else_is_sent
 
 #[test]
 fn nothing_is_written_or_sent_once_this_mac_has_another_role_or_id() {
-    type Role = fn() -> Res<Option<Mac>>;
     let joined: Role = || Err("this Mac is joined".into());
     let other: Role = || Ok(Some(Mac::of(&json!(LAPTOP), &json!("Laptop")).unwrap()));
     for role in [joined, other] {

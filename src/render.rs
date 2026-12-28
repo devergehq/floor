@@ -7,6 +7,9 @@ pub fn text(v: &Value, by: By) -> String {
     if let Some(m) = v["message"].as_str() {
         out.push(m.to_string());
     }
+    if let Some(h) = v["hint"].as_str() {
+        out.push(h.to_string());
+    }
     if let Some(c) = v["counts"].as_object() {
         let c = |k: &str| &c[k];
         out.push(format!(

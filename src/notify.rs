@@ -2,8 +2,9 @@
 //!
 //! Allele's socket speaks `allele.ext/1` (crates/allele-contract in its repository). This asks it which sessions
 //! there are and types a notice into those that are between two turns. A session that is busy, waits for a person
-//! or is not running gets one notice for everything, when it can take one. General posts wait until the last notice is
-//! an hour old, or go along with something that is meant for the session (`Store::news`).
+//! or is not running gets one notice for everything, when it can take one. Threads in a project's topics wait until the
+//! last notice is 10 minutes old and general posts until it is an hour old, or they go along with something that is
+//! meant for the session (`Store::news`).
 //!
 //! On the Mac that keeps the records for others too, it asks Millryte instead, in the same words. Millryte passes a
 //! notice on to the Allele of the Mac where the session runs. That can break in the middle, so each notice has an id
@@ -122,8 +123,7 @@ pub fn start(gate: &Gate, mac: Option<&Mac>) {
             continue;
         }
         // Opening the store notes this Mac, so its id is looked at first.
-        let own = caller::records().and_then(|own| caller::still(mac.as_ref(), own.as_ref()));
-        match own.and_then(|_| Store::open()) {
+        match this_mac(caller::records, &via, mac.as_ref()).and_then(|_| Store::open()) {
             Ok(s) => {
                 let mut n = Notifier::new(s, via.clone(), gate.clone());
                 n.mac = mac.clone();
@@ -133,6 +133,17 @@ pub fn start(gate: &Gate, mac: Option<&Mac>) {
         }
         std::thread::sleep(Duration::from_secs(60));
     });
+}
+
+type Role = fn() -> Res<Option<Mac>>;
+
+/// This Mac, if it keeps the records for others too. An error if it has another id than it was told, or if who types the
+/// notices was chosen for another role: then nothing may be written or sent until the server is started again.
+fn this_mac(role: Role, via: &Via, told: Option<&Mac>) -> Res<Option<Mac>> {
+    let own = role()?;
+    caller::still(told, own.as_ref())?;
+    caller::same_role(via.far(), own.as_ref())?;
+    Ok(own)
 }
 
 /// A session, as the list has it.
@@ -182,7 +193,7 @@ struct Notifier {
     seen: (i64, i64),
     said: String,
     /// This Mac, if it keeps the records for others too, and an error if it may have no store open.
-    role: fn() -> Res<Option<Mac>>,
+    role: Role,
     /// This Mac, as the start line named it.
     mac: Option<Mac>,
 }
@@ -206,9 +217,7 @@ impl Notifier {
     }
 
     fn own(&self) -> Res<Option<Mac>> {
-        let own = (self.role)()?;
-        caller::still(self.mac.as_ref(), own.as_ref())?;
-        Ok(own)
+        this_mac(self.role, &self.via, self.mac.as_ref())
     }
 
     /// Once, and not each time it happens again.
@@ -345,6 +354,7 @@ impl Notifier {
             self.busy.insert(at.clone());
             let (tx, gate, via, store) =
                 (self.tx.clone(), self.gate.clone(), self.via.clone(), PathBuf::from(self.s.path()));
+            let (role, told) = (self.role, self.mac.clone());
             std::thread::spawn(move || {
                 let mut ask = json!({ "op": "sessions_prompt", "session_id": x.id, "prompt": notice.text });
                 if let Some(mac) = &x.mac {
@@ -354,7 +364,7 @@ impl Notifier {
                 // Looked at last, when Allele has already answered and only the notice itself is left to send.
                 let (outcome, why) = tell(&via, &ask, |send| {
                     let open = look(&gate);
-                    *open && !Store::switched_off(&store) && send()
+                    *open && !Store::switched_off(&store) && this_mac(role, &via, told.as_ref()).is_ok() && send()
                 });
                 let _ = tx.send(Sent { at, agent, mark: notice.mark, again, outcome, why });
             });
@@ -508,8 +518,8 @@ fn text(n: &News) -> String {
     );
     let end = "\nRead a thread with floor_read, answer with floor_reply, follow or mute a topic or one thread with \
                floor_follow. The commands: `floor read <id>`, `floor reply <id> \"...\"`, `floor follow` and `floor unfollow`.";
-    let around = (!n.around.is_empty()).then(|| format!("\nTopics you can follow: {}", n.around.join(", ")));
-    let room = LONGEST - end.chars().count() - 230;
+    let first = names("You follow", &n.follows) + &names("You can also follow", &n.others);
+    let room = LONGEST - end.chars().count() - 230 - first.chars().count();
     let mut length = out.chars().count();
     let line = |p: &NewsPost, max| {
         let reply = p.reply_to.map(|r| format!(", on #{r}")).unwrap_or_default();
@@ -522,7 +532,6 @@ fn text(n: &News) -> String {
     let mut lines: Vec<(Option<i64>, String)> =
         direct.iter().map(|p| (Some(p.id), line(p, 280))).chain(topics).collect();
     let used = length + lines.iter().map(|l| l.1.chars().count()).sum::<usize>();
-    let used = used + around.as_ref().map_or(0, |a| a.chars().count().min(600));
     let each = (room.saturating_sub(used) / general.len().max(1)).saturating_sub(70).clamp(120, 280);
     lines.extend(general.iter().map(|p| (Some(p.id), line(p, each))));
     let (mut left, mut numbers) = (0, Vec::new());
@@ -541,10 +550,26 @@ fn text(n: &News) -> String {
         let which = if numbers.is_empty() { String::new() } else { format!(" ({}{more})", numbers.join(", ")) };
         out += &format!("\nand {left} more: see floor_inbox and floor_topics{which}.");
     }
-    if let Some(a) = around.map(|a| plain(&a)).filter(|a| out.chars().count() + a.chars().count() <= room) {
-        out += &a;
+    out + &first + "\n" + end
+}
+
+/// A line with as many topics as fit in it, or nothing if there are none.
+fn names(title: &str, all: &[String]) -> String {
+    let (mut line, mut shown) = (String::new(), 0);
+    for name in all {
+        let next = plain(&format!("{}{name}", if shown == 0 { "" } else { ", " }));
+        if line.chars().count() + next.chars().count() > 300 {
+            break;
+        }
+        line += &next;
+        shown += 1;
     }
-    out + "\n" + end
+    let more = if shown < all.len() { format!(" and {} more: see floor_topics", all.len() - shown) } else { "".into() };
+    if all.is_empty() {
+        line
+    } else {
+        format!("\n{title}: {line}{more}")
+    }
 }
 
 #[cfg(test)]
@@ -557,6 +582,7 @@ mod tests {
     use crate::store::{Agent, NewEntry};
     use std::os::unix::net::UnixListener;
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::sync::Mutex;
 
     /// Plays Allele: its sessions, what it answers to a prompt, and what was typed.
@@ -690,6 +716,17 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
+        /// Until this many notices are written down, which happens a moment after the last one was typed.
+        fn until_recorded(&self, notices: i64) {
+            let c = rusqlite::Connection::open(self.dir.path().join("f.db")).unwrap();
+            c.busy_timeout(Duration::from_secs(10)).unwrap();
+            let count = || c.query_row("SELECT count(*) FROM notices", [], |r| r.get::<_, i64>(0)).unwrap();
+            let start = Instant::now();
+            while count() < notices {
+                assert!(start.elapsed() < Duration::from_secs(20), "the notice was not recorded");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         /// The session has just had a general post, so the next one has to wait.
         fn after_one_notice(&mut self) -> (Agent, Agent) {
             let (one, two) = (self.agent(ONE), self.agent(TWO));
@@ -711,6 +748,37 @@ mod tests {
         fn quiet_for(&self, seconds: u64) {
             std::thread::sleep(Duration::from_secs(seconds));
             assert_eq!(self.allele.typed(), []);
+        }
+    }
+
+    #[test]
+    fn nothing_is_sent_through_allele_once_this_mac_has_the_records() {
+        // How often `mac.json` is still missing when it is looked at. Each of the three looks has to be enough.
+        static MISSING: AtomicUsize = AtomicUsize::new(0);
+        fn role() -> Res<Option<Mac>> {
+            let missing = MISSING.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok();
+            Ok((!missing).then(|| Mac { id: "a".repeat(64), name: "Tower".into() }))
+        }
+        for missing in 0..4 {
+            let mut t = Setting::new();
+            let (one, _) = (t.agent(ONE), t.agent(TWO));
+            t.allele.set(&[(TWO, "deliverable_now"), ("33333333-cccc", "deliverable_now")]);
+            t.say(&one, "which oven?");
+            std::thread::sleep(Duration::from_secs(4));
+            set(&t.gate, true);
+            let s = Store::at(t.dir.path().join("f.db")).unwrap();
+            let mut n = Notifier::new(s, Via::Allele(t.dir.path().join("a.sock")), t.gate.clone());
+            n.role = role;
+            MISSING.store(missing, SeqCst);
+            assert_eq!(n.round().is_err(), missing < 2, "{missing}");
+            assert_eq!(t.allele.came("sessions_list"), missing.min(1), "{missing}");
+            let agents = t.s.who(None).unwrap()["agents"].as_array().unwrap().len();
+            assert_eq!(agents, if missing < 2 { 2 } else { 3 }, "{missing}: nobody new is written down");
+            if missing >= 2 {
+                let sent = n.rx.recv_timeout(Duration::from_secs(20)).unwrap();
+                assert_eq!(sent.outcome == Outcome::Told, missing == 3, "{missing}");
+            }
+            assert_eq!(t.allele.typed().len(), usize::from(missing == 3), "{missing}");
         }
     }
 
@@ -807,6 +875,8 @@ mod tests {
         let mut t = Setting::new();
         let one = t.agent(ONE);
         t.s.topic(&one, "bread", "Everything about bread and ovens").unwrap();
+        t.s.topic(&one, "elsewhere/cakes", "Cakes and what goes on them").unwrap();
+        t.s.agent_of("33333333-cccc", "dairy").unwrap();
         t.say(&one, "from before");
         t.allele.set(&[(TWO, "deliverable_now")]);
         t.start();
@@ -815,10 +885,13 @@ mod tests {
         t.say(&one, "news");
         let got = t.until_typed();
         assert!(got[0].1.contains("news") && !got[0].1.contains("from before"), "{got:?}");
-        assert!(got[0].1.contains("Topics you can follow: ") && got[0].1.contains("bakery/bread"), "{got:?}");
+        let follows = "\nYou follow: all/general, all/floor-feedback, bakery/general, bakery/bread\n";
+        // Topics of other projects only if someone meant them for others.
+        assert!(got[0].1.contains(follows) && got[0].1.contains("\nYou can also follow: elsewhere/cakes\n"), "{got:?}");
         t.age_notices(61);
         t.say(&one, "more news");
-        assert!(!t.until_typed()[0].1.contains("Topics you can follow"));
+        let got = t.until_typed();
+        assert!(!got[0].1.contains("You follow:") && !got[0].1.contains("You can also follow"), "{got:?}");
         t.stop();
     }
 
@@ -954,10 +1027,75 @@ mod tests {
         t.stop();
     }
 
+    /// A thread in the project's own topic.
+    fn say_at_home(t: &mut Setting, me: &Agent, body: &str) {
+        let topic = Some("bakery/general".to_string());
+        t.s.post(me, NewEntry { kind: "say", body: body.into(), topic, ..Default::default() }).unwrap();
+    }
+
+    #[test]
+    fn project_threads_wait_ten_minutes_and_come_as_one_also_after_a_restart() {
+        let mut t = Setting::new();
+        let (one, _) = t.after_one_notice();
+        t.say(&one, "for everyone");
+        say_at_home(&mut t, &one, "second");
+        say_at_home(&mut t, &one, "third");
+        t.quiet_for(7);
+        t.age_notices(8);
+        // Another Floor on the same store, which knows only what is written there.
+        t.stop();
+        std::thread::sleep(LOOK * 2);
+        (t.gate, t.running) = (Gate::default(), false);
+        t.start();
+        t.quiet_for(7);
+        t.age_notices(11);
+        let got = t.until_typed();
+        assert!(got.len() == 1 && ["second", "third", "for everyone"].iter().all(|w| got[0].1.contains(w)), "{got:?}");
+        // A general post alone still waits for the hour, and after a quiet time a project's thread does not wait.
+        t.until_recorded(2);
+        t.say(&one, "later");
+        t.age_notices(11);
+        t.quiet_for(7);
+        say_at_home(&mut t, &one, "fourth");
+        let got = t.until_typed();
+        assert!(got.len() == 1 && got[0].1.contains("fourth") && got[0].1.contains("later"), "{got:?}");
+        t.stop();
+    }
+
+    #[test]
+    fn a_question_takes_the_waiting_project_thread_along_and_nothing_is_lost_or_told_twice() {
+        let mut t = Setting::new();
+        let (one, _) = t.after_one_notice();
+        say_at_home(&mut t, &one, "held back");
+        t.quiet_for(6);
+        let to = vec!["22222222".to_string()];
+        t.s.post(&one, NewEntry { kind: "ask", body: "which oven?".into(), to, ..Default::default() }).unwrap();
+        let got = t.until_typed();
+        assert!(got.len() == 1 && got[0].1.contains("which oven?") && got[0].1.contains("held back"), "{got:?}");
+        t.until_recorded(2);
+        t.age_notices(11);
+        t.quiet_for(7);
+        t.stop();
+    }
+
+    #[test]
+    fn a_first_topic_made_by_the_floor_wakes_nobody() {
+        let mut t = Setting::new();
+        let two = t.agent(TWO);
+        t.s.agent_of("33333333-cccc", "dairy").unwrap();
+        assert!(t.s.news(two.id).unwrap().is_none());
+        // Allele names a project as it likes.
+        for odd in ["a/b", "", "All"] {
+            t.s.agent_of(&format!("4444444{}-dddd", odd.len()), odd).unwrap();
+        }
+        let all = t.s.topics(&two, None, true).unwrap()["topics"].to_string();
+        assert!(all.contains("dairy/general") && !all.contains("a/b") && !all.contains("\"/general"), "{all}");
+    }
+
     #[test]
     fn what_is_meant_for_a_session_does_not_wait_and_takes_the_general_posts_along() {
         type Post = fn(&mut Setting, &Agent, &Agent);
-        let cases: [(&str, Post); 5] = [
+        let cases: [(&str, Post); 4] = [
             ("a reply", |t, one, two| {
                 let id = t.say(two, "who has flour?");
                 let n = NewEntry { kind: "reply", body: "direct".into(), reply_to: Some(id), ..Default::default() };
@@ -972,12 +1110,6 @@ mod tests {
             }),
             ("a new topic in its project", |t, one, _| {
                 t.s.topic(one, "ovens", "A direct word about ovens").unwrap();
-            }),
-            ("a topic it chose", |t, one, two| {
-                t.s.topic(one, "elsewhere/bread", "Everything about bread and ovens").unwrap();
-                t.s.follow(two, "elsewhere/bread", true).unwrap();
-                let topic = Some("elsewhere/bread".to_string());
-                t.s.post(one, NewEntry { kind: "say", body: "direct".into(), topic, ..Default::default() }).unwrap();
             }),
         ];
         std::thread::scope(|s| {
@@ -1071,7 +1203,7 @@ mod tests {
             let mut posts = vec![post(1, "mentioned you")];
             posts.extend((2..=last).map(|id| post(id, "you follow all/general")));
             let topics = vec![("elsewhere/cakes".to_string(), "y".repeat(200))];
-            text(&News { posts, topics, around: vec![], entry: 0, topic: 0 })
+            text(&News { posts, topics, follows: vec![], others: vec![], entry: 0, topic: 0 })
         };
         let t = hour(13);
         assert!(t.contains(&"x".repeat(280)) && t.contains("#13 ") && !t.contains("more: see floor_inbox"), "{t}");
@@ -1161,13 +1293,15 @@ mod tests {
         let t = text(&News {
             posts: (1..60).map(post).collect(),
             topics,
-            around: vec!["all/x".into(); 900],
+            follows: vec!["all/x".into(); 900],
+            others: vec!["p/y".into(); 900],
             entry: 0,
             topic: 0,
         });
         assert!(t.chars().count() <= 4_000, "{}", t.chars().count());
         assert!(t.chars().all(|c| c == '\n' || !c.is_control()));
         assert!(t.contains("more: see floor_inbox"));
+        assert!(t.contains("\nYou follow: all/x, ") && t.contains("\nYou can also follow: p/y, "), "{t}");
         assert_eq!(quote("a \"b\"\nc", 80), "\"a 'b' c\"");
     }
 }

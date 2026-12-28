@@ -385,6 +385,55 @@ fn an_agent_that_visits_a_workspace_stays_who_it_is_and_takes_nothing_along() {
 }
 
 #[test]
+fn a_known_session_that_joins_in_another_workspace_stays_with_its_agent() {
+    for (mac, name, here) in [(LAPTOP, "Laptop", false), (TOWER, "Tower", true)] {
+        let f = Floor::new();
+        // One session, in the folder of a workspace or in none.
+        let at = |workspace: Option<&str>| {
+            let v = agent(mac, name, "bakery", "aaaa1111");
+            with(v, json!({"here":here,"workspace":workspace,"project":workspace.map(|_| "bakery")}))
+        };
+        f.ok(&at(Some("aaaa1111")), &["join", "--area", "first"]);
+        f.ok(&at(Some("bbbb2222")), &["join", "--area", "second"]);
+        let said = f.ok(&at(None), &["brief"])["message"].as_str().unwrap().to_string();
+        assert!(said.starts_with(&format!("You are bakery/first on {name}.")), "{said}");
+    }
+}
+
+#[test]
+fn an_agent_on_another_mac_follows_its_projects_topics_as_one_here_does() {
+    let f = Floor::new();
+    let (here, far) = (at_tower("bakery", "aaaa1111"), agent(LAPTOP, "Laptop", "bakery", "aaaa1111"));
+    let follows = |who: &Value| -> String {
+        let v = f.ok(who, &["who"]);
+        let of_this_mac = |a: &&Value| a["mac"] == who["mac_name"];
+        v["agents"].as_array().unwrap().iter().find(of_this_mac).unwrap()["follows"].as_str().unwrap().into()
+    };
+    f.ok(&here, &["brief"]);
+    f.ok(&far, &["brief"]);
+    f.ok(&here, &["topic", "ovens", "--about", "Everything about ovens"]);
+    for who in [&here, &far] {
+        assert_eq!(follows(who), "all/general, all/floor-feedback, bakery/general, bakery/ovens");
+    }
+    // The Floor made the first one itself, which is no news and of no Mac.
+    let new = f.ok(&far, &["inbox"])["new_topics"].clone();
+    assert!(
+        new.as_array().unwrap().len() == 1 && new[0]["topic"] == "bakery/ovens" && new[0]["mac"] == "Tower",
+        "{new}"
+    );
+    let all = f.ok(&far, &["topics"])["topics"].clone();
+    let first = all.as_array().unwrap().iter().find(|t| t["topic"] == "bakery/general").unwrap();
+    assert!(first["mac"].is_null(), "{first}");
+    // One that it left stays left there, and is still followed here.
+    f.ok(&far, &["unfollow", "ovens"]);
+    f.ok(&far, &["join", "--area", "far"]);
+    assert!(!follows(&far).contains("ovens") && follows(&here).contains("ovens"));
+    // Whoever moves to another project follows its topics too.
+    f.ok(&far, &["join", "--project", "dairy", "--area", "far"]);
+    assert!(follows(&far).ends_with("dairy/general") && !follows(&here).contains("dairy"));
+}
+
+#[test]
 fn one_that_the_floor_does_not_know_is_not_tied_to_a_workspace_by_a_visit() {
     let f = Floor::new();
     let visitor = agent(LAPTOP, "Laptop", "bakery", "abcd1234");
@@ -1005,6 +1054,7 @@ fn whoever_sets_home_does_not_choose_who_answers_and_allele_is_no_way_out() {
         l
     };
     let (millryte, allele) = (socket(".millryte", "sessions.sock"), socket(".allele", "control.sock"));
+    f.mac_json(&records());
     let app = App::start_as(&f, Some(json!({"id":TOWER,"name":"Tower"})), true, |c| {
         c.env_remove("FLOOR_DB");
     });
@@ -1143,6 +1193,125 @@ fn a_page_server_holds_to_the_id_in_mac_json() {
 }
 
 #[test]
+fn a_page_server_whose_mac_changes_its_role_answers_503_until_it_is_started_again() {
+    let f = Floor::new();
+    let (all, tower) = (["/health", "/wall", "/"], json!({"id":TOWER,"name":"Tower"}));
+    let every = |app: &App, code: &str| {
+        for path in all {
+            let said = app.get(path, "");
+            assert!(said.starts_with(&format!("HTTP/1.1 {code}")), "{path}: {said}");
+        }
+    };
+    let noted = || f.one::<i64>("SELECT (SELECT count(*) FROM macs)+(SELECT count(*) FROM first_mac)");
+    let changes = |app: &mut App| writeln!(app.tool.stdin.as_mut().unwrap(), "{{\"changes\":true}}").unwrap();
+    // A Mac that never had a `mac.json`, also once other things are in that folder.
+    let mut app = App::start(&f, None);
+    every(&app, "200");
+    std::fs::create_dir_all(f.0.path().join(".millryte")).unwrap();
+    changes(&mut app);
+    every(&app, "200");
+    // It gets the records for others too.
+    f.mac_json(&records());
+    changes(&mut app);
+    every(&app, "503");
+    assert!(app.get("/wall", "").contains("has the records for other Macs too by now"));
+    assert_eq!(noted(), 0, "nothing is written any more");
+    assert_eq!(app.end().0, Some(0));
+    for told in [Some(tower), None] {
+        f.mac_json(&records());
+        let mut app = App::start(&f, told);
+        every(&app, "200");
+        assert_eq!(app.health()["old_rows_mac"], TOWER);
+        // And it is on its own again.
+        std::fs::remove_file(f.0.path().join(".millryte/mac.json")).unwrap();
+        changes(&mut app);
+        every(&app, "503");
+        assert!(app.get("/wall", "").contains("is on its own again"));
+        assert_eq!(app.end().0, Some(0));
+    }
+    let app = App::start(&f, None);
+    every(&app, "200");
+    app.end();
+}
+
+/// The real server, with the usual store of a home folder that is only this test's.
+#[test]
+fn a_running_server_leaves_allele_alone_once_its_mac_has_the_records() {
+    let f = Floor::new();
+    std::fs::create_dir_all(f.0.path().join(".allele")).unwrap();
+    let allele = std::os::unix::net::UnixListener::bind(f.0.path().join(".allele/control.sock")).unwrap();
+    allele.set_nonblocking(true).unwrap();
+    let app = App::start_as(&f, None, true, |c| {
+        c.env_remove("FLOOR_DB");
+    });
+    // Into the store that this server has open.
+    let run = |args: &[&str]| {
+        let o = f.cmd(args).env_remove("FLOOR_DB").env("FLOOR_AGENT", "one").output().unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+    };
+    run(&["join", "--project", "bakery", "--area", "one"]);
+    let say = || run(&["say", "hello"]);
+    assert_eq!(app.health()["status"], "ok");
+    say();
+    assert!(soon(|| allele.accept().is_ok()), "alone, it asks Allele");
+    f.mac_json(&records());
+    std::thread::sleep(Duration::from_secs(2));
+    while allele.accept().is_ok() {}
+    say();
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(allele.accept().is_err(), "it still asks Allele");
+    app.end();
+}
+
+#[test]
+fn a_request_that_is_cut_off_is_not_taken_for_one_that_names_nobody() {
+    let f = Floor::new();
+    f.ok(&example(), &["say", "soup"]);
+    let app = App::start(&f, None);
+    let host = format!("Host: floor.localhost:{0}\r\nOrigin: http://floor.localhost:{0}\r\n", app.port);
+    let whole = |path: &str| format!("{path} HTTP/1.1\r\n{host}Millryte-Caller: {}\r\n", example());
+    // What came, and whether the other side said that no more will come.
+    let answer = |sent: &str, over: bool| {
+        let mut s = TcpStream::connect(("127.0.0.1", app.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
+        s.write_all(sent.as_bytes()).unwrap();
+        if over {
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    let get = whole("GET /wall");
+    assert!(answer(&format!("{get}\r\n"), true).starts_with("HTTP/1.1 200"), "all of it");
+    let name = get.find("Millryte-Caller").unwrap();
+    let mut long = get[..name].to_string();
+    long += &format!("X: {}", "x".repeat(64 * 1024 - long.len() - 3));
+    let post = whole("POST /use");
+    let cut = [
+        ("before the header", get[..name].to_string()),
+        ("within its name", get[..name + 9].to_string()),
+        ("within what it says", get[..name + 40].to_string()),
+        ("before the empty line", get.clone()),
+        ("by its length", long),
+        ("a post, before the header", post[..post.find("Millryte-Caller").unwrap()].to_string()),
+        ("within the body", format!("{post}Content-Type: application/json\r\nContent-Length: 16\r\n\r\n{{\"unsent\"")),
+    ];
+    std::thread::scope(|t| {
+        for ((what, sent), over) in cut.iter().flat_map(|c| [(c, true), (c, false)]) {
+            let answer = &answer;
+            t.spawn(move || {
+                let said = answer(sent, over);
+                let right = said.starts_with("HTTP/1.1 400") && said.ends_with("that was not a whole request");
+                assert!(right && !said.contains("soup"), "{what}, over {over}: {said}");
+            });
+        }
+    });
+    assert!(app.health()["last_use"].is_null());
+    app.end();
+}
+
+#[test]
 fn the_check_before_a_move_reads_the_copy_on_a_joined_mac_and_leaves_it_as_it_was() {
     let f = Floor::new();
     f.mac_json(&joined());
@@ -1195,11 +1364,11 @@ fn version_7_changes_no_row_and_going_back_to_6_keeps_everything_but_the_macs() 
 }
 
 /// The Floor as it was released before this one. The tests that need it are run by
-///     FLOOR_BEFORE=/path/to/floor-0.7.0 cargo test --test macs -- --ignored
+///     FLOOR_BEFORE=/path/to/floor-0.8.0 cargo test --test macs -- --ignored
 fn floor_before() -> String {
-    let bin = std::env::var("FLOOR_BEFORE").expect("FLOOR_BEFORE names a Floor 0.7.0");
+    let bin = std::env::var("FLOOR_BEFORE").expect("FLOOR_BEFORE names a Floor 0.8.0");
     let o = Command::new(&bin).arg("--version").output().unwrap();
-    assert!(text(&o).starts_with("floor 0.7.0"), "{}", text(&o));
+    assert!(text(&o).starts_with("floor 0.8.0"), "{}", text(&o));
     bin
 }
 
@@ -1218,6 +1387,11 @@ fn alone_every_output_exit_code_and_row_is_the_same_as_in_the_last_release() {
             ("s", &["join", "--project", "other", "--area", "s"]),
             ("a", &["topic", "ovens", "--about", "Everything about ovens"]),
             ("w", &["say", "hello @a", "--lesson"]),
+            ("w", &["say", "for everyone"]),
+            ("w", &["unfollow", "ovens"]),
+            ("w", &["say", "it is hot", "--topic", "ovens"]),
+            ("s", &["join", "--project", "bakery", "--area", "s"]),
+            ("s", &["join", "--project", "other", "--area", "s"]),
             ("a", &["inbox"]),
             ("a", &["reply", "1", "hi"]),
             ("w", &["inbox"]),
@@ -1255,6 +1429,10 @@ fn alone_every_output_exit_code_and_row_is_the_same_as_in_the_last_release() {
                 };
                 let o = c.output().unwrap();
                 said.push(format!("{args:?} {:?} {}", o.status.code(), no_times(&text(&o))));
+            }
+            if args.contains(&"it is hot") {
+                // Topics are sorted by the whole second of their last post.
+                std::thread::sleep(Duration::from_millis(1100));
             }
         }
         let mut c = f.plain(bin, &["mcp"]);

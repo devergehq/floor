@@ -539,7 +539,7 @@ fn health_comes_from_the_store_and_from_the_page() {
     let db = d.path().join("f.db");
     let want = json!({ "agreement": 1, "tool": "floor", "version": env!("CARGO_PKG_VERSION"), "status": "ok",
         "pid": app.tool.id(), "safe_mode": false, "changes": true, "last_use": null, "unsent": false,
-        "store": { "path": db, "version": VERSION, "counts": { "agents": 1, "topics": 2, "entries": 1 } } });
+        "store": { "path": db, "version": VERSION, "counts": { "agents": 1, "topics": 3, "entries": 1 } } });
     assert_eq!(h, want);
 
     // Reading is not use. Typing is, and it needs no sign-in, but the right origin and JSON.
