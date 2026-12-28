@@ -4,13 +4,19 @@
 //! there are and types a notice into those that are between two turns. A session that is busy, waits for a person
 //! or is not running gets one notice for everything, when it can take one. General posts wait until the last notice is
 //! an hour old, or go along with something that is meant for the session (`Store::news`).
-use crate::store::{News, NewsPost, Store};
+//!
+//! On the Mac that keeps the records for others too, it asks Millryte instead, in the same words. Millryte passes a
+//! notice on to the Allele of the Mac where the session runs. That can break in the middle, so each notice has an id
+//! there, and one whose end is not known is asked about again with the same id and text until it is.
+use crate::caller::{self, Mac};
+use crate::store::{Mark, News, NewsPost, Notice, Store};
 use crate::Res;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Lines, Write};
+use std::io::{BufRead, BufReader, Lines, Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
@@ -24,6 +30,8 @@ const AGAIN: Duration = Duration::from_secs(5);
 const REFUSED: Duration = Duration::from_secs(300);
 /// Allele waits up to 30 seconds to see the session start.
 const ANSWER: Duration = Duration::from_secs(45);
+/// Millryte waits up to 60 for the other Mac.
+const ANSWER_FROM_AFAR: Duration = Duration::from_secs(75);
 /// Allele takes 4,000 characters.
 const LONGEST: usize = 3_800;
 /// What the log says while the Allele that runs is too old.
@@ -42,37 +50,125 @@ fn look(gate: &Gate) -> RwLockReadGuard<'_, bool> {
     gate.read().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Starts it, if this is the real store. A test or a copy must never write to the user's sessions.
-pub fn start(gate: &Gate) {
-    let gate = gate.clone();
-    let socket = match (Store::is_default(), std::env::home_dir()) {
-        (true, Some(home)) => home.join(".allele/control.sock"),
-        _ => return,
-    };
+/// Who types the notices.
+#[derive(Clone, Debug, PartialEq)]
+enum Via {
+    /// Allele, for the sessions on this Mac.
+    Allele(PathBuf),
+    /// Millryte, for the sessions on every Mac.
+    Millryte(PathBuf),
+}
+
+impl Via {
+    /// Nobody, unless this is the real store. A test or a copy must never write to the user's sessions.
+    fn find(several: bool) -> Option<Self> {
+        if several {
+            let home = home_of_the_user()?;
+            return Store::is_default_of(&home).then(|| Self::Millryte(home.join(".millryte/sessions.sock")));
+        }
+        Store::is_default().then(std::env::home_dir)?.map(|h| Self::Allele(h.join(".allele/control.sock")))
+    }
+
+    fn far(&self) -> bool {
+        matches!(self, Self::Millryte(_))
+    }
+
+    fn name(&self) -> &'static str {
+        if self.far() {
+            "Millryte"
+        } else {
+            "Allele"
+        }
+    }
+
+    fn connect(&self) -> Res<UnixStream> {
+        let path = match self {
+            Self::Allele(p) => p,
+            Self::Millryte(p) => {
+                // Whoever answers here decides what is taken for delivered, so it has to be the user's own.
+                let m = std::fs::symlink_metadata(p).map_err(|e| format!("Millryte's sessions.sock: {e}"))?;
+                let mine = m.uid() == unsafe { libc::geteuid() };
+                if !m.file_type().is_socket() || !mine || m.mode() & 0o777 != 0o600 {
+                    return Err("Millryte's sessions.sock is not a socket of this user alone, so it is not used".into());
+                }
+                p
+            }
+        };
+        Ok(UnixStream::connect(path)?)
+    }
+}
+
+/// What macOS has for the user, and not `HOME`: whoever sets that could choose who answers.
+fn home_of_the_user() -> Option<PathBuf> {
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut p: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    let failed = unsafe { libc::getpwuid_r(libc::geteuid(), &mut p, buf.as_mut_ptr().cast(), buf.len(), &mut found) };
+    if failed != 0 || found.is_null() || p.pw_dir.is_null() {
+        return None;
+    }
+    // It points into `buf`, which is still here.
+    let dir = unsafe { std::ffi::CStr::from_ptr(p.pw_dir) }.to_str().ok()?;
+    Some(PathBuf::from(dir)).filter(|d| d.is_absolute())
+}
+
+/// Starts it, if this is the real store. With a Mac named, for the sessions of every Mac.
+pub fn start(gate: &Gate, mac: Option<&Mac>) {
+    let (gate, mac) = (gate.clone(), mac.cloned());
+    let Some(via) = Via::find(mac.is_some()) else { return };
     std::thread::spawn(move || loop {
         std::thread::sleep(LOOK);
         if !*look(&gate) {
             continue;
         }
-        match Store::open() {
-            Ok(s) => Notifier::new(s, socket.clone(), gate.clone()).run(),
+        // Opening the store notes this Mac, so its id is looked at first.
+        let own = caller::records().and_then(|own| caller::still(mac.as_ref(), own.as_ref()));
+        match own.and_then(|_| Store::open()) {
+            Ok(s) => {
+                let mut n = Notifier::new(s, via.clone(), gate.clone());
+                n.mac = mac.clone();
+                n.run()
+            }
             Err(e) => crate::app::note(&format!("no notices to sessions: {e}")),
         }
         std::thread::sleep(Duration::from_secs(60));
     });
 }
 
+/// A session, as the list has it.
+struct Listed {
+    id: String,
+    project: String,
+    input: String,
+    /// Where it runs. None when Allele itself was asked, which knows only its own Mac.
+    mac: Option<Mac>,
+}
+
+/// What Allele or Millryte says there is.
+#[derive(Default)]
+struct List {
+    sessions: Vec<Listed>,
+    /// Every Mac that was reached, and the ids of its sessions that have not ended.
+    reached: HashMap<String, HashSet<String>>,
+    macs: Vec<Mac>,
+}
+
 /// What a notice to one session came to.
 struct Sent {
-    session: String,
+    /// The session and its Mac.
+    at: String,
     agent: i64,
-    news: News,
+    mark: Mark,
+    /// It had been sent before, and what became of it was not known.
+    again: bool,
     outcome: Outcome,
+    /// Why it was not taken, if the user can do something about that.
+    why: Option<String>,
 }
 
 struct Notifier {
     s: Store,
-    socket: PathBuf,
+    via: Via,
     gate: Gate,
     tx: Sender<Sent>,
     rx: Receiver<Sent>,
@@ -84,45 +180,81 @@ struct Notifier {
     live: Vec<(String, i64)>,
     asked: Option<Instant>,
     seen: (i64, i64),
+    said: String,
+    /// This Mac, if it keeps the records for others too, and an error if it may have no store open.
+    role: fn() -> Res<Option<Mac>>,
+    /// This Mac, as the start line named it.
+    mac: Option<Mac>,
 }
 
 impl Notifier {
-    fn new(s: Store, socket: PathBuf, gate: Gate) -> Self {
+    fn new(s: Store, via: Via, gate: Gate) -> Self {
         let (tx, rx) = channel();
         let (done, busy, not_before, live) = Default::default();
-        Self { s, socket, gate, tx, rx, done, busy, not_before, live, asked: None, seen: (0, 0) }
+        let (asked, seen, said) = Default::default();
+        Self { s, via, gate, tx, rx, done, busy, not_before, live, asked, seen, said, role: caller::records, mac: None }
     }
 
     /// Goes on after an error, with what it knows: a notice that is not recorded yet must not be sent again.
     fn run(mut self) -> ! {
-        let mut said = String::new();
         loop {
             std::thread::sleep(LOOK);
             if let Err(e) = self.round() {
-                let e = e.to_string();
-                if e != said {
-                    crate::app::note(&format!("notices to sessions: {e}. Trying again"));
-                    said = e;
-                }
+                self.say(&format!("{e}. Trying again"));
             }
         }
     }
 
-    fn waits(&self, session: &str) -> bool {
-        self.busy.contains(session) || self.not_before.get(session).is_some_and(|t| *t > Instant::now())
+    fn own(&self) -> Res<Option<Mac>> {
+        let own = (self.role)()?;
+        caller::still(self.mac.as_ref(), own.as_ref())?;
+        Ok(own)
+    }
+
+    /// Once, and not each time it happens again.
+    fn say(&mut self, what: &str) {
+        if self.said != what {
+            crate::app::note(&format!("notices to sessions: {what}"));
+            self.said = what.into();
+        }
+    }
+
+    fn waits(&self, at: &str) -> bool {
+        self.busy.contains(at) || self.not_before.get(at).is_some_and(|t| *t > Instant::now())
     }
 
     fn record(&mut self) -> Res<()> {
         self.done.extend(self.rx.try_iter());
         while let Some(x) = self.done.last() {
-            match x.outcome {
-                Outcome::Told => self.s.told(x.agent, &x.news)?,
-                Outcome::Later(wait) => {
-                    self.not_before.insert(x.session.clone(), Instant::now() + wait);
+            let wait = match x.outcome {
+                Outcome::Told => self.s.told(x.agent, &x.mark).map(|_| None)?,
+                Outcome::Over => {
+                    let (agent, mark) = (x.agent, x.mark);
+                    self.s.dropped(agent, &mark).map(|_| None)?
                 }
+                Outcome::NotTyped(wait) => {
+                    if self.via.far() {
+                        self.s.not_sent(x.agent)?;
+                    }
+                    Some(wait)
+                }
+                // This try did nothing. An earlier one still may have.
+                Outcome::Later(wait) => {
+                    if self.via.far() && !x.again {
+                        self.s.not_sent(x.agent)?;
+                    }
+                    Some(wait)
+                }
+                Outcome::Unknown => Some(AGAIN),
+            };
+            let x = self.done.pop().expect("it was just looked at");
+            if let Some(w) = wait {
+                self.not_before.insert(x.at.clone(), Instant::now() + w);
             }
-            self.busy.remove(&x.session);
-            self.done.pop();
+            self.busy.remove(&x.at);
+            if let Some(why) = x.why {
+                self.say(&why);
+            }
         }
         Ok(())
     }
@@ -134,6 +266,8 @@ impl Notifier {
             if !*open {
                 return Ok(());
             }
+            // If this Mac has another role or id by now, nothing more is written or sent.
+            self.own()?;
             self.record()?;
         }
         // The user's switch. It is read each time, so it works without a restart.
@@ -152,78 +286,162 @@ impl Notifier {
             return Ok(());
         }
         // Allele may be closed. Then everything waits in the store.
-        let answer = sessions(&self.socket);
+        let answer = sessions(&self.via);
         let unchecked = answer.as_ref().is_err_and(|e| e.to_string() == UNCHECKED);
-        let sessions = answer.unwrap_or_default();
+        let trouble = answer.as_ref().err().filter(|_| unchecked || self.via.far()).map(|e| e.to_string());
+        let list = answer.unwrap_or_default();
         // That can take long, so both may have changed.
         let open = look(&gate);
         if !*open || self.s.notices_off()? {
             return Ok(());
         }
+        let own = self.own()?;
         self.asked = Some(Instant::now());
         self.seen = newest;
         self.live.clear();
-        if unchecked {
-            return Err(UNCHECKED.into());
+        if let Some(e) = trouble {
+            return Err(e.into());
         }
-        for x in sessions {
-            let (Some(id), Some(project)) = (x["session_id"].as_str(), x["project"].as_str()) else { continue };
-            let input = x["input"].as_str().unwrap_or("");
-            if !["deliverable_now", "deliverable_at_next_boundary", "blocked_on_prompt"].contains(&input) {
+        if self.via.far() {
+            for m in &list.macs {
+                // The newest name of this Mac is in `mac.json`.
+                self.s.note(own.as_ref().filter(|o| o.id == m.id).unwrap_or(m), false)?;
+            }
+            self.s.ended(&list.reached, newest)?;
+        }
+        for x in list.sessions {
+            let live = ["deliverable_now", "deliverable_at_next_boundary", "blocked_on_prompt"];
+            let live = live.contains(&x.input.as_str());
+            let at = format!("{} {}", x.mac.as_ref().map_or("", |m| &m.id), x.id);
+            let agent = match &x.mac {
+                None if live => Some(self.s.agent_of(&x.id, &x.project)?),
+                None => None,
+                Some(mac) => self.s.agent_at(mac, &x.id, &x.project, live)?,
+            };
+            let Some(agent) = agent else { continue };
+            if live {
+                self.live.push((at.clone(), agent));
+            }
+            if self.waits(&at) {
                 continue;
             }
-            let agent = self.s.agent_of(id, project)?;
-            self.live.push((id.to_string(), agent));
-            if input != "deliverable_now" || self.waits(id) {
-                continue;
-            }
-            let Some(news) = self.s.news(agent)? else { continue };
-            self.busy.insert(id.to_string());
-            let (tx, gate, socket, store) =
-                (self.tx.clone(), self.gate.clone(), self.socket.clone(), PathBuf::from(self.s.path()));
-            let session = id.to_string();
+            // Nothing else is sent before it is known what became of the last one. Asking types nothing twice, so it
+            // does not matter what the session is doing.
+            let before = if self.via.far() { self.s.unanswered(agent)? } else { None };
+            let again = before.is_some();
+            let notice = match before {
+                Some(n) => n,
+                None if x.input == "deliverable_now" => {
+                    let Some(news) = self.s.news(agent)? else { continue };
+                    let id = if self.via.far() { notice_id(news.entry, &x.id)? } else { String::new() };
+                    let n = Notice { id, text: text(&news), mark: news.mark() };
+                    if self.via.far() {
+                        self.s.sending(agent, &n)?;
+                    }
+                    n
+                }
+                None => continue,
+            };
+            self.busy.insert(at.clone());
+            let (tx, gate, via, store) =
+                (self.tx.clone(), self.gate.clone(), self.via.clone(), PathBuf::from(self.s.path()));
             std::thread::spawn(move || {
+                let mut ask = json!({ "op": "sessions_prompt", "session_id": x.id, "prompt": notice.text });
+                if let Some(mac) = &x.mac {
+                    ask["mac"] = json!(mac.id);
+                    ask["notice"] = json!(notice.id);
+                }
                 // Looked at last, when Allele has already answered and only the notice itself is left to send.
-                let outcome = tell(&socket, &session, &text(&news), |send| {
+                let (outcome, why) = tell(&via, &ask, |send| {
                     let open = look(&gate);
                     *open && !Store::switched_off(&store) && send()
                 });
-                let _ = tx.send(Sent { session, agent, news, outcome });
+                let _ = tx.send(Sent { at, agent, mark: notice.mark, again, outcome, why });
             });
         }
         Ok(())
     }
 }
 
-#[derive(Clone, Copy)]
-enum Outcome {
-    Told,
-    Later(Duration),
+/// Never the same for two texts, also not after an older copy of the store was put back. So part of it is random.
+fn notice_id(entry: i64, session: &str) -> Res<String> {
+    let mut b = [0u8; 8];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    let short: String = session.chars().filter(char::is_ascii_alphanumeric).take(8).collect();
+    Ok(format!("floor:{entry}:{short}:{:016x}", u64::from_ne_bytes(b)))
 }
 
-fn tell(socket: &Path, session: &str, prompt: &str, may: impl Fn(&mut dyn FnMut() -> bool) -> bool) -> Outcome {
-    let ask = json!({ "op": "sessions_prompt", "session_id": session, "prompt": prompt });
-    let Ok(mut line) = Line::open(socket, "prompt") else { return Outcome::Later(AGAIN) };
-    if !may(&mut || line.say(&ask).is_ok()) {
-        return Outcome::Later(AGAIN);
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Outcome {
+    /// It was typed, or may have been and must not be typed again.
+    Told,
+    /// The session took nothing, now or in an earlier try.
+    NotTyped(Duration),
+    /// This try did nothing. That says nothing about an earlier one.
+    Later(Duration),
+    /// Nobody is there to get it any more.
+    Over,
+    /// It was passed on, and what became of it is not known.
+    Unknown,
+}
+
+fn tell(via: &Via, ask: &Value, may: impl Fn(&mut dyn FnMut() -> bool) -> bool) -> (Outcome, Option<String>) {
+    let far = via.far();
+    let Ok(mut line) = Line::open(via, "prompt") else { return (Outcome::Later(AGAIN), None) };
+    if !may(&mut || line.say(ask).is_ok()) {
+        return (Outcome::Later(AGAIN), None);
     }
-    let Ok(v) = line.hear() else { return Outcome::Later(AGAIN) };
-    match (v["result"].as_str(), v["code"].as_str()) {
+    let Ok(v) = line.hear() else { return (if far { Outcome::Unknown } else { Outcome::Later(AGAIN) }, None) };
+    let outcome = match (v["result"].as_str(), v["code"].as_str()) {
         (Some("prompted"), _) => Outcome::Told,
         // It is in the input box, and sending it again would put it there twice.
         (_, Some("prompt_delivery_unconfirmed")) => Outcome::Told,
         (_, Some("not_dispatched")) => Outcome::Later(REFUSED),
+        (_, Some("session_busy" | "session_awaiting_person" | "session_not_live")) => Outcome::NotTyped(AGAIN),
+        (_, Some("not_approved")) if far => Outcome::Over,
+        (_, Some("not_known")) if far => Outcome::Unknown,
+        (_, None) if far => Outcome::Unknown,
         _ => Outcome::Later(AGAIN),
-    }
+    };
+    // Such as an Allele there that is too old. A Mac that is just away is not listed as reached, and nothing is sent.
+    let why = (v["code"] == "cannot_reach").then(|| v["message"].as_str().map(str::to_string)).flatten();
+    (outcome, why)
 }
 
-fn sessions(socket: &Path) -> Res<Vec<Value>> {
-    let mut line = Line::open(socket, "observe")?;
+fn sessions(via: &Via) -> Res<List> {
+    let mut line = Line::open(via, "observe")?;
     line.say(&json!({ "op": "sessions_list" }))?;
-    match line.hear()?["sessions"].take() {
-        Value::Array(l) => Ok(l),
-        _ => Err("Allele gave no list of sessions".into()),
+    let v = line.hear()?;
+    let who = via.name();
+    let all = v["sessions"].as_array().ok_or_else(|| format!("{who} gave no list of sessions"))?;
+    let mut list = List::default();
+    if via.far() {
+        for m in v["macs"].as_array().ok_or("Millryte does not say which Macs it reached")? {
+            let mac = Mac::read(m)?;
+            if m["reached"] == true {
+                list.reached.insert(mac.id.clone(), HashSet::new());
+            }
+            list.macs.push(mac);
+        }
     }
+    for x in all {
+        let (Some(id), Some(project)) = (x["session_id"].as_str(), x["project"].as_str()) else { continue };
+        let mac = if via.far() {
+            let Ok(mac) = Mac::of(&x["mac"], &x["mac_name"]) else { continue };
+            // What a Mac that is away had before says nothing about now.
+            let Some(there) = list.reached.get_mut(&mac.id) else { continue };
+            if ["archived", "done"].contains(&x["state"].as_str().unwrap_or("")) {
+                continue;
+            }
+            there.insert(id.into());
+            Some(mac)
+        } else {
+            None
+        };
+        let input = x["input"].as_str().unwrap_or("").into();
+        list.sessions.push(Listed { id: id.into(), project: project.into(), input, mac });
+    }
+    Ok(list)
 }
 
 /// A connection for one question.
@@ -233,9 +451,9 @@ struct Line {
 }
 
 impl Line {
-    fn open(socket: &Path, capability: &str) -> Res<Self> {
-        let out = UnixStream::connect(socket)?;
-        out.set_read_timeout(Some(ANSWER))?;
+    fn open(via: &Via, capability: &str) -> Res<Self> {
+        let out = via.connect()?;
+        out.set_read_timeout(Some(if via.far() { ANSWER_FROM_AFAR } else { ANSWER }))?;
         out.set_write_timeout(Some(AGAIN))?;
         let lines = BufReader::new(out.try_clone()?).lines();
         let mut line = Self { out, lines };
@@ -243,7 +461,7 @@ impl Line {
             "client": { "id": "floor", "version": env!("CARGO_PKG_VERSION") } }))?;
         let hello = line.hear()?;
         if hello["result"] != "hello" {
-            return Err(format!("Allele refused: {hello}").into());
+            return Err(format!("{} refused: {hello}", via.name()).into());
         }
         // Without this check a notice would be sent together with what the user has typed and not sent.
         if !hello["prompt_guards"].as_array().is_some_and(|g| g.iter().any(|x| x == "unsent_text")) {
@@ -255,7 +473,7 @@ impl Line {
         Ok(self.out.write_all(format!("{v}\n").as_bytes())?)
     }
     fn hear(&mut self) -> Res<Value> {
-        Ok(serde_json::from_str(&self.lines.next().ok_or("Allele closed the connection")??)?)
+        Ok(serde_json::from_str(&self.lines.next().ok_or("the connection was closed")??)?)
     }
 }
 
@@ -330,10 +548,15 @@ fn text(n: &News) -> String {
 }
 
 #[cfg(test)]
+#[path = "notify_macs.rs"]
+mod macs;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::{Agent, NewEntry};
     use std::os::unix::net::UnixListener;
+    use std::path::Path;
     use std::sync::Mutex;
 
     /// Plays Allele: its sessions, what it answers to a prompt, and what was typed.
@@ -433,7 +656,8 @@ mod tests {
             set(&self.gate, true);
             if !std::mem::replace(&mut self.running, true) {
                 let s = Store::at(self.dir.path().join("f.db")).unwrap();
-                let n = Notifier::new(s, self.dir.path().join("a.sock"), self.gate.clone());
+                let mut n = Notifier::new(s, Via::Allele(self.dir.path().join("a.sock")), self.gate.clone());
+                n.role = || Ok(None);
                 std::thread::spawn(move || n.run());
             }
         }
@@ -554,7 +778,8 @@ mod tests {
     fn an_allele_that_is_replaced_by_an_old_one_in_between_is_sent_nothing() {
         let t = Setting::new();
         *t.allele.old.lock().unwrap() = true;
-        let outcome = tell(&t.dir.path().join("a.sock"), ONE, "a notice", |send| send());
+        let ask = json!({ "op": "sessions_prompt", "session_id": ONE, "prompt": "a notice" });
+        let (outcome, _) = tell(&Via::Allele(t.dir.path().join("a.sock")), &ask, |send| send());
         assert!(matches!(outcome, Outcome::Later(_)));
         assert_eq!(t.allele.typed(), []);
     }

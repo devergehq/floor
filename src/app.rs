@@ -1,7 +1,7 @@
 //! Run by the Millryte app: `floor serve --from-app`. The app holds the ports and the only write end of this
 //! program's standard input. See "The start line" and parts 1 and 2 of its agreement.
 use crate::serve::Event;
-use crate::{serve, update, Exit, Res};
+use crate::{caller::Mac, serve, update, Exit, Res};
 use serde_json::Value;
 use std::io::{BufRead, Write};
 use std::net::TcpListener;
@@ -15,6 +15,8 @@ pub struct Start {
     pub address: String,
     pub hostname: Option<String>,
     pub changes: bool,
+    /// This Mac, if it keeps the records for others too.
+    pub mac: Option<Mac>,
 }
 
 /// Standard output is not used, and this may be a pipe that nobody reads any more, so a failure is ignored.
@@ -71,6 +73,10 @@ fn read(v: &Value) -> Result<Start, String> {
         Value::Null => None,
         h => Some(serve::hostname(h.as_str().unwrap_or("")).map_err(|e| format!("`hostname`: {e}"))?),
     };
+    let mac = match &v["mac"] {
+        Value::Null => None,
+        m => Some(Mac::read(m).map_err(|e| format!("`mac`: {e}"))?),
+    };
     let address = v["address"].as_str().unwrap_or("");
     if hostname.is_some() && update::safe_mode() {
         return Err("safe mode: `hostname` must be null".into());
@@ -88,7 +94,7 @@ fn read(v: &Value) -> Result<Start, String> {
         .and_then(|p| p.iter().map(|n| n.as_i64().and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 2)).collect());
     let fds = fds.filter(|f| f.len() == 2 && f[0] != f[1]).ok_or("`ports` must be two file numbers")?;
     let listeners = fds.into_iter().map(|fd| take(fd, port)).collect::<Result<_, _>>()?;
-    Ok(Start { listeners, address: address.into(), hostname, changes })
+    Ok(Start { listeners, address: address.into(), hostname, changes, mac })
 }
 
 const OWN: &str = "floor";
