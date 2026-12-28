@@ -401,6 +401,17 @@ fn a_known_session_that_joins_in_another_workspace_stays_with_its_agent() {
 }
 
 #[test]
+fn the_answer_to_join_names_the_mac() {
+    let f = Floor::new();
+    for (who, name) in
+        [(at_tower("bakery", "aaaa1111"), "Tower"), (agent(LAPTOP, "Laptop", "bakery", "aaaa1111"), "Laptop")]
+    {
+        let said = f.ok(&who, &["join", "--area", "api"])["message"].as_str().unwrap().to_string();
+        assert!(said.starts_with(&format!("You are bakery/api on {name}, and you follow all/general, ")), "{said}");
+    }
+}
+
+#[test]
 fn an_agent_on_another_mac_follows_its_projects_topics_as_one_here_does() {
     let f = Floor::new();
     let (here, far) = (at_tower("bakery", "aaaa1111"), agent(LAPTOP, "Laptop", "bakery", "aaaa1111"));
