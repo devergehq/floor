@@ -117,11 +117,15 @@ fn a_topic_needs_a_description_and_reaches_its_followers_in_any_project() {
     f.ok("far", &["follow", "bakery/outbox"]);
     assert_eq!(
         f.ok("ui", &["say", "events arrive twice", "--topic", "outbox"])["told"],
-        json!(["other/far (you follow bakery/outbox)"])
+        json!([
+            "bakery/data (you follow bakery/outbox)",
+            "bakery/api (you follow bakery/outbox)",
+            "other/far (you follow bakery/outbox)"
+        ])
     );
     assert!(f.wakes("far"));
     f.ok("far", &["unfollow", "bakery/outbox"]);
-    assert_eq!(f.ok("ui", &["say", "still", "--topic", "outbox"])["delivered"], 0);
+    assert_eq!(f.ok("ui", &["say", "still", "--topic", "outbox"])["delivered"], 2);
     // Not following does not stop anyone reading or joining in.
     f.ok("data", &["reply", "1", "dedupe on the event id"]);
     assert_eq!(len(&f.ok("api", &["read", "1"])["entries"]), 2);
@@ -207,7 +211,7 @@ fn a_store_from_before_notices_gets_the_subscriptions() {
     assert_eq!(f.ok("api", &["say", "hello"])["delivered"], 3);
     let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
     assert_eq!(n("SELECT count(*) FROM follows"), 4 * 3);
-    assert_eq!(n("SELECT count(*) FROM notified WHERE topic=3"), 4, "old topics are not told as new ones");
+    assert_eq!(n("SELECT count(*) FROM notified WHERE topic=5"), 4, "old topics are not told as new ones");
 }
 
 #[test]
@@ -261,7 +265,117 @@ fn joining_says_what_you_follow() {
     let f = Floor::team();
     f.ok("ui", &["topic", "css", "--about", "Styling and layout questions"]);
     let said = f.ok("api", &["join", "--area", "api", "--follow", "css"])["message"].to_string();
-    assert!(said.contains("you follow all/general, all/floor-feedback, bakery/css"), "{said}");
+    assert!(said.contains("you follow all/general, all/floor-feedback, bakery/general, bakery/css"), "{said}");
+}
+
+/// What an agent follows outside the shared topics.
+fn follows(f: &Floor, who: &str) -> Vec<String> {
+    let v = f.ok("", &["who"]);
+    let me = v["agents"].as_array().unwrap().iter().find(|a| a["area"] == who).unwrap().clone();
+    let mut l: Vec<_> = me["follows"].as_str().unwrap().split(", ").map(str::to_string).collect();
+    l.retain(|t| !t.starts_with("all/"));
+    l.sort();
+    l
+}
+
+#[test]
+fn a_session_follows_its_projects_topics_from_the_start_and_one_it_left_stays_left() {
+    let f = Floor::team();
+    assert_eq!((follows(&f, "ui"), follows(&f, "far")), (vec!["bakery/general".into()], vec!["other/general".into()]));
+    f.ok("ui", &["topic", "bread", "--about", "Everything about bread and ovens"]);
+    // From another project, and still for those in this one.
+    f.ok("far", &["topic", "bakery/cakes", "--about", "Cakes and what goes on them"]);
+    let all = ["bakery/bread", "bakery/cakes", "bakery/general"];
+    f.ok("late", &["join", "--project", "bakery", "--area", "late"]);
+    for who in ["api", "late"] {
+        assert_eq!(follows(&f, who), all, "{who}");
+    }
+    assert_eq!(follows(&f, "far"), ["bakery/cakes", "other/general"]);
+    for t in all {
+        f.ok("late", &["unfollow", t]);
+    }
+    f.ok("late", &["join", "--area", "late"]);
+    f.ok("late", &["join", "--project", "bakery", "--area", "late"]);
+    f.ok("late", &["say", "hello"]);
+    f.ok("late", &["say", "hello", "--topic", "bread"]);
+    f.ok("late", &["brief"]);
+    assert!(follows(&f, "late").is_empty());
+}
+
+#[test]
+fn who_moves_to_another_project_follows_its_topics_unless_it_was_there_before() {
+    let f = Floor::team();
+    f.ok("ui", &["topic", "bread", "--about", "Everything about bread and ovens"]);
+    f.ok("far", &["join", "--project", "bakery", "--area", "far"]);
+    assert_eq!(follows(&f, "far"), ["bakery/bread", "bakery/general", "other/general"]);
+    // It still follows one there, and then it has only posted there.
+    let there_and_back = |left: &str, stays: &[&str]| {
+        f.ok("far", &["unfollow", left]);
+        for p in ["other", "bakery"] {
+            f.ok("far", &["join", "--project", p, "--area", "far"]);
+        }
+        assert_eq!(follows(&f, "far"), stays);
+    };
+    there_and_back("bakery/bread", &["bakery/general", "other/general"]);
+    f.ok("far", &["say", "hello"]);
+    there_and_back("bakery/general", &["other/general"]);
+    // A project nobody was in yet.
+    f.ok("far", &["join", "--project", "dairy", "--area", "far"]);
+    assert_eq!(follows(&f, "far"), ["dairy/general", "other/general"]);
+}
+
+#[test]
+fn a_projects_first_topic_is_made_once_and_is_news_to_nobody() {
+    let f = Floor::team();
+    f.inbox("api");
+    let kids: Vec<_> = (0..12)
+        .map(|i| {
+            let a = format!("a{i}");
+            f.cmd(&a, &["join", "--project", "dairy", "--area", &a]).stdout(Stdio::piped()).spawn().unwrap()
+        })
+        .collect();
+    for o in kids.into_iter().map(|k| k.wait_with_output().unwrap()).collect::<Vec<_>>() {
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    }
+    let made = f.ok("far", &["topics", "--project", "dairy"])["topics"].clone();
+    let made: Vec<_> = made.as_array().unwrap().iter().filter(|t| t["topic"] == "dairy/general").collect();
+    assert_eq!(made.len(), 1);
+    assert_eq!((&made[0]["followers"], &made[0]["posts"]), (&json!(12), &json!(0)));
+    assert_eq!(len(&f.ok("api", &["inbox"])["new_topics"]), 0);
+}
+
+#[test]
+fn a_post_for_everyone_is_answered_with_where_news_of_the_project_belongs() {
+    let f = Floor::team();
+    let hint = |args: &[&str]| f.ok("ui", args)["hint"].clone();
+    assert_eq!(hint(&["say", "hello"]), "For news that matters only in bakery: bakery/general.");
+    for t in ["bread", "cakes", "ovens"] {
+        f.ok("ui", &["topic", t, "--about", "Something about baking"]);
+    }
+    f.ok("ui", &["say", "it is hot", "--topic", "bread"]);
+    // Three at most: where there was a post last, then the newest.
+    let line = "For news that matters only in bakery: bakery/bread, bakery/ovens, bakery/cakes.";
+    assert_eq!(hint(&["say", "hello", "--topic", "general"]), line);
+    for args in [
+        &["say", "hello", "--lesson"][..],
+        &["say", "hello", "--topic", "bread"],
+        &["say", "hello", "--topic", "all/floor-feedback"],
+        &["reply", "1", "hello"],
+        &["ask", "hello?", "--to", "api"],
+    ] {
+        assert!(hint(args).is_null(), "{args:?}");
+    }
+    // Programs read the rest, which stays as it was. People get one more line.
+    let v = f.ok("ui", &["say", "hello"]);
+    let mut keys: Vec<_> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(keys, ["delivered", "hint", "id", "message", "told"]);
+    assert!(!v["message"].as_str().unwrap().contains("matters only"));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_floor"));
+    let o = c.args(["say", "hello"]).env("FLOOR_DB", f.db()).env("FLOOR_AGENT", "ui");
+    let o = o.env_remove("CLAUDE_CODE_SESSION_ID").current_dir(f.0.path()).output().unwrap();
+    let said = String::from_utf8(o.stdout).unwrap();
+    assert!(said.lines().count() == 2 && said.lines().nth(1) == Some(line), "{said}");
 }
 
 #[test]
