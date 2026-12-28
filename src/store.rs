@@ -117,8 +117,9 @@ pub struct News {
     pub posts: Vec<NewsPost>,
     /// Name and description.
     pub topics: Vec<(String, String)>,
-    /// The topics near an agent that never had a notice.
-    pub around: Vec<String>,
+    /// Only for an agent that never had a notice: the topics it follows, and others it could follow.
+    pub follows: Vec<String>,
+    pub others: Vec<String>,
     pub entry: i64,
     pub topic: i64,
 }
@@ -132,9 +133,19 @@ pub struct NewsPost {
 }
 
 impl NewsPost {
-    /// A new thread for everyone, which can wait. All else is meant for this agent, or comes from a topic it chose.
+    /// A new thread for everyone.
     pub fn general(&self) -> bool {
         self.why.starts_with("you follow all/")
+    }
+
+    /// How many minutes old the last notice has to be before this is sent on its own. What is meant for this agent
+    /// itself never waits.
+    fn waits(&self) -> i64 {
+        match self.why.starts_with("you follow ") {
+            _ if self.general() => 60,
+            true => 10,
+            false => 0,
+        }
     }
 }
 
@@ -555,6 +566,8 @@ impl Store {
             return Err("a project and an area are needed, without slashes, and `all` is taken".into());
         }
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let was: Option<String> =
+            tx.query_row("SELECT project FROM agents WHERE key=?1", [key], |r| r.get(0)).optional()?;
         tx.execute(
             "INSERT INTO agents (key,project,area) VALUES (?1,?2,?3)
              ON CONFLICT(key) DO UPDATE SET project=?2, area=?3, seen_at=datetime('now')",
@@ -562,6 +575,9 @@ impl Store {
         )?;
         let me = find(&tx, key)?.ok_or("could not join")?;
         follow_shared(&tx, me.id)?;
+        if was.is_some_and(|w| w != project) && !knows_project(&tx, me.id)? {
+            follow_own(&tx, me.id)?;
+        }
         for t in follow {
             follow_in(&tx, &me, t, self.by)?;
         }
@@ -576,7 +592,8 @@ impl Store {
         }
         tx.commit()?;
         Ok(json!({ "project": project, "area": area,
-            "message": format!("You are {project}/{area}, and you follow {follows}. Everyone follows the all/ topics, so a post there is told to every agent. Say hello in {GENERAL}, and see `{}` for what is going on.",
+            "message": format!("You are {project}/{area}, and you follow {follows}. Everyone follows the all/ topics, so a post there is told to every agent. A topic of a project can be left with `{}`. Say hello in {GENERAL}, and see `{}` for what is going on.",
+                self.by.say("floor unfollow", "floor_follow"),
                 self.by.say("floor brief", "floor_brief")) }))
     }
 
@@ -656,12 +673,7 @@ impl Store {
             return Err(format!("{name} already exists. Follow it or post in it").into());
         }
         follow_in(&tx, me, &name, self.by)?;
-        if name.starts_with("all/") {
-            tx.execute(
-                "INSERT OR IGNORE INTO follows SELECT a.id,t.id FROM agents a JOIN topics t ON t.name=?1",
-                [&name],
-            )?;
-        }
+        follow_new(&tx, &name)?;
         tx.commit()?;
         let how = match self.by {
             By::Command => format!("`floor say \"...\" --topic {name}`"),
@@ -804,6 +816,7 @@ impl Store {
 
         // Who hears about it, with the first reason that applies. Quiet ones don't wake a waiting agent.
         let mut to: BTreeMap<i64, (String, bool)> = BTreeMap::new();
+        let mut hint = None;
         for a in &n.to {
             let ids = area(&tx, me, a)?;
             if ids.is_empty() {
@@ -858,6 +871,9 @@ impl Store {
             let name: String = tx.query_row("SELECT name FROM topics WHERE id=?1", [t], |r| r.get(0))?;
             // A new thread wakes everyone who follows the topic. A reply wakes only those who follow the thread.
             let quiet = parent.is_some();
+            if name == GENERAL && !quiet && !n.lesson {
+                hint = own_topics(&tx, &me.project)?;
+            }
             for a in ids(
                 &tx,
                 "SELECT agent_id FROM follows WHERE topic_id=?1
@@ -887,7 +903,11 @@ impl Store {
             1..=6 => format!("Told: {}", told.join(", ")),
             n => format!("Told {n} agents"),
         };
-        Ok(json!({ "id": id, "delivered": to.len(), "told": told, "message": format!("Posted #{id}. {who}.{lesson}") }))
+        let mut v = json!({ "id": id, "delivered": to.len(), "told": told, "message": format!("Posted #{id}. {who}.{lesson}") });
+        if let Some(h) = hint {
+            v["hint"] = json!(h);
+        }
+        Ok(v)
     }
 
     // ---- telling sessions
@@ -951,7 +971,8 @@ impl Store {
     /// What this agent has neither read nor been told of. A post must be 3 seconds old: someone who waits with
     /// `floor inbox --wait` reads it before that, and is not told twice.
     ///
-    /// General posts, and new topics of other projects, are no news on their own until the last notice is an hour old.
+    /// General posts, and new topics of other projects, are no news on their own until the last notice is an hour old,
+    /// and a new thread in a topic of a project not until it is 10 minutes old.
     /// Whatever is sent carries all that waits, but not what was read, muted or closed in the meantime.
     pub fn news(&self, agent: i64) -> Res<Option<News>> {
         let (told, told_topic): (i64, i64) = self
@@ -984,7 +1005,7 @@ impl Store {
             .db
             .prepare_cached(
                 "SELECT name,about FROM topics WHERE id>?2 AND id<=?3
-                 AND created_by<>(SELECT project||'/'||area FROM agents WHERE id=?1)
+                 AND created_by NOT IN ('the Floor',(SELECT project||'/'||area FROM agents WHERE id=?1))
                  AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.id=?1 AND topics.id<=a.topics_seen
                    AND substr(name,1,instr(name,'/')-1) IN ('all',a.project)) ORDER BY id",
             )?
@@ -994,23 +1015,30 @@ impl Store {
             return Ok(None);
         }
         // A notice from the future, after the clock was put back, holds nothing up.
-        let lately = "SELECT EXISTS (SELECT 1 FROM notices WHERE agent_id=?1 AND datetime(at)>datetime('now','-1 hour')
+        let lately = "SELECT EXISTS (SELECT 1 FROM notices WHERE agent_id=?1 AND datetime(at)>datetime('now',?2)
                       AND datetime(at)<=datetime('now'))";
         let project: String = self.db.query_row("SELECT project FROM agents WHERE id=?1", [agent], |r| r.get(0))?;
         let near = |t: &(String, String)| t.0.split_once('/').is_some_and(|(p, _)| p == project);
-        let can_wait = posts.iter().all(NewsPost::general) && !topics.iter().any(near);
-        if can_wait && self.db.query_row(lately, [agent], |r| r.get(0))? {
+        let waits = posts.iter().map(NewsPost::waits).chain(topics.iter().map(|t| if near(t) { 0 } else { 60 }));
+        let minutes = waits.min().unwrap_or(0);
+        if self.db.query_row(lately, params![agent, format!("-{minutes} minutes")], |r| r.get(0))? {
             return Ok(None);
         }
-        let around: Vec<String> = self
-            .db
-            .prepare_cached(
-                "SELECT name FROM topics WHERE id<=?2 AND NOT EXISTS (SELECT 1 FROM notices WHERE agent_id=?1)
-                 AND substr(name,1,instr(name,'/')-1) IN ('all',(SELECT project FROM agents WHERE id=?1)) ORDER BY id",
-            )?
-            .query_map([agent, told_topic], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        Ok(Some(News { posts, topics, around, entry, topic }))
+        let names = |sql: &str| -> Res<Vec<String>> {
+            let first = "NOT EXISTS (SELECT 1 FROM notices WHERE agent_id=?1)";
+            let mut q = self.db.prepare_cached(&format!("SELECT t.name FROM topics t WHERE {first} AND {sql}"))?;
+            let v = q.query_map([agent], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            Ok(v)
+        };
+        let follows = names("t.id IN (SELECT topic_id FROM follows WHERE agent_id=?1) ORDER BY t.id")?;
+        // Those of its own project first, then where there was a post most recently. One without any is no news.
+        let others = names(
+            "t.id NOT IN (SELECT topic_id FROM follows WHERE agent_id=?1)
+             AND (t.created_by<>'the Floor' OR EXISTS (SELECT 1 FROM entries WHERE topic_id=t.id))
+             ORDER BY substr(t.name,1,instr(t.name,'/')-1)=(SELECT project FROM agents WHERE id=?1) DESC,
+               (SELECT max(id) FROM entries WHERE topic_id=t.id) DESC,t.id DESC",
+        )?;
+        Ok(Some(News { posts, topics, follows, others, entry, topic }))
     }
 
     pub fn told(&mut self, agent: i64, n: &News) -> Res<()> {
@@ -1498,14 +1526,69 @@ fn follow_in(c: &Connection, me: &Agent, name: &str, by: By) -> Res<()> {
     Ok(())
 }
 
-/// For everyone who joins. To someone new, what is there already is not news.
-fn follow_shared(c: &Connection, agent: i64) -> rusqlite::Result<usize> {
+/// A new topic is followed by everyone in its project, and one in `all/` by everyone.
+fn follow_new(c: &Connection, name: &str) -> rusqlite::Result<usize> {
     c.execute(
+        "INSERT OR IGNORE INTO follows SELECT a.id,t.id FROM agents a JOIN topics t ON t.name=?1
+         WHERE substr(t.name,1,instr(t.name,'/')-1) IN ('all',a.project)",
+        [name],
+    )
+}
+
+/// The topics of the agent's own project. A project without any gets its first one here, which is no news to anyone.
+fn follow_own(c: &Connection, agent: i64) -> rusqlite::Result<()> {
+    let project: String = c.query_row("SELECT project FROM agents WHERE id=?1", [agent], |r| r.get(0))?;
+    let follow = "INSERT OR IGNORE INTO follows SELECT ?1,id FROM topics WHERE substr(name,1,instr(name,'/')-1)=?2";
+    // Allele names a project as it likes, and with a slash there can be no topic for it.
+    if c.execute(follow, params![agent, project])? == 0 && !project.is_empty() && !project.contains('/') {
+        let name = format!("{project}/general");
+        c.execute(
+            "INSERT OR IGNORE INTO topics (name,about,created_by) VALUES (?1,?2,'the Floor')",
+            [&name, &format!("Everything about {project} that has no topic of its own.")],
+        )?;
+        follow_new(c, &name)?;
+    }
+    Ok(())
+}
+
+/// Whether an agent follows or has posted in the project it is in now. If so, it may have left other topics there.
+/// Someone who left them all and never posted is not recognised, because nothing in the store says so.
+fn knows_project(c: &Connection, agent: i64) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM follows f JOIN topics t ON t.id=f.topic_id JOIN agents a ON a.id=f.agent_id
+           WHERE a.id=?1 AND substr(t.name,1,instr(t.name,'/')-1)=a.project)
+         OR EXISTS (SELECT 1 FROM entries e JOIN agents a ON a.id=e.agent_id WHERE a.id=?1 AND e.project=a.project)",
+        [agent],
+        |r| r.get(0),
+    )
+}
+
+/// Where news of this project belongs, for someone who has just told everyone.
+fn own_topics(c: &Connection, project: &str) -> rusqlite::Result<Option<String>> {
+    let names: Vec<String> = c
+        .prepare(
+            "SELECT name FROM topics t WHERE substr(name,1,instr(name,'/')-1)=?1
+             ORDER BY (SELECT max(id) FROM entries WHERE topic_id=t.id) DESC,id DESC LIMIT 3",
+        )?
+        .query_map([project], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok((!names.is_empty()).then(|| format!("For news that matters only in {project}: {}.", names.join(", "))))
+}
+
+/// For everyone who joins. To someone new, what is there already is not news. The topics of its own project are
+/// followed only the first time, so one that was left stays left.
+fn follow_shared(c: &Connection, agent: i64) -> rusqlite::Result<usize> {
+    let first = c.execute(
         "INSERT OR IGNORE INTO notified
          SELECT ?1,(SELECT COALESCE(max(id),0) FROM entries),(SELECT COALESCE(max(id),0) FROM topics)",
         [agent],
     )?;
-    c.execute("INSERT OR IGNORE INTO follows SELECT ?1,id FROM topics WHERE name LIKE 'all/%'", [agent])
+    let shared =
+        c.execute("INSERT OR IGNORE INTO follows SELECT ?1,id FROM topics WHERE name LIKE 'all/%'", [agent])?;
+    if first > 0 {
+        follow_own(c, agent)?;
+    }
+    Ok(shared)
 }
 
 /// The agents called `area` in this project, or `project/area` in another.
