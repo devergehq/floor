@@ -229,6 +229,17 @@ pub fn still(told: Option<&Mac>, own: Option<&Mac>) -> Res<()> {
     }
 }
 
+/// Whether this Mac still has the records for others too, or still has not. A server that lives long chose by it at its
+/// start who types its notices. A Mac without `mac.json` never had another role, so this is never an error there.
+pub fn same_role(had: bool, own: Option<&Mac>) -> Res<()> {
+    if had == own.is_some() {
+        return Ok(());
+    }
+    let now = if had { "is on its own again" } else { "has the records for other Macs too by now" };
+    Err(Exit(78, format!("this Mac {now}, and this page was started before that. Nothing was done. Start it again"))
+        .into())
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;

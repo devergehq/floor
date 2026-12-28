@@ -96,7 +96,7 @@ pub fn run_from_app() -> Res<()> {
     site.changes = start.changes;
     site.mac = start.mac;
     // First, so that no session of this Mac is taken for one from afar.
-    site.look_at_the_role()?;
+    site.had = Some(site.look_at_the_role()?.is_some());
     notify::set(&site.notices, start.changes && !site.trial);
     notify::start(&site.notices, site.mac.as_ref());
     let (tx, rx) = channel();
@@ -299,6 +299,8 @@ struct Site {
     mac: Option<Mac>,
     /// Whether the store has it.
     noted: bool,
+    /// Whether it had the records at the start. Only when the app runs the page: the app starts it again.
+    had: Option<bool>,
     /// Asked for each request: this Mac, if it does, and an error if it may have no store open.
     role: fn() -> Res<Option<Mac>>,
     /// Links that still work, in memory only, and when each stops.
@@ -321,6 +323,7 @@ impl Site {
             trial: false,
             mac: None,
             noted: false,
+            had: None,
             role: caller::records,
             links: vec![],
             clock: Box::new(clock),
@@ -390,6 +393,9 @@ impl Site {
     fn look_at_the_role(&mut self) -> Res<Option<Mac>> {
         let own = (self.role)()?;
         caller::still(self.mac.as_ref(), own.as_ref())?;
+        if let Some(had) = self.had {
+            caller::same_role(had, own.as_ref())?;
+        }
         if own.is_some() && own != self.mac {
             (self.mac, self.noted) = (own.clone(), false);
         }

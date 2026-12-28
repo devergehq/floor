@@ -123,8 +123,7 @@ pub fn start(gate: &Gate, mac: Option<&Mac>) {
             continue;
         }
         // Opening the store notes this Mac, so its id is looked at first.
-        let own = caller::records().and_then(|own| caller::still(mac.as_ref(), own.as_ref()));
-        match own.and_then(|_| Store::open()) {
+        match this_mac(caller::records, &via, mac.as_ref()).and_then(|_| Store::open()) {
             Ok(s) => {
                 let mut n = Notifier::new(s, via.clone(), gate.clone());
                 n.mac = mac.clone();
@@ -134,6 +133,17 @@ pub fn start(gate: &Gate, mac: Option<&Mac>) {
         }
         std::thread::sleep(Duration::from_secs(60));
     });
+}
+
+type Role = fn() -> Res<Option<Mac>>;
+
+/// This Mac, if it keeps the records for others too. An error if it has another id than it was told, or if who types the
+/// notices was chosen for another role: then nothing may be written or sent until the server is started again.
+fn this_mac(role: Role, via: &Via, told: Option<&Mac>) -> Res<Option<Mac>> {
+    let own = role()?;
+    caller::still(told, own.as_ref())?;
+    caller::same_role(via.far(), own.as_ref())?;
+    Ok(own)
 }
 
 /// A session, as the list has it.
@@ -183,7 +193,7 @@ struct Notifier {
     seen: (i64, i64),
     said: String,
     /// This Mac, if it keeps the records for others too, and an error if it may have no store open.
-    role: fn() -> Res<Option<Mac>>,
+    role: Role,
     /// This Mac, as the start line named it.
     mac: Option<Mac>,
 }
@@ -207,9 +217,7 @@ impl Notifier {
     }
 
     fn own(&self) -> Res<Option<Mac>> {
-        let own = (self.role)()?;
-        caller::still(self.mac.as_ref(), own.as_ref())?;
-        Ok(own)
+        this_mac(self.role, &self.via, self.mac.as_ref())
     }
 
     /// Once, and not each time it happens again.
@@ -346,6 +354,7 @@ impl Notifier {
             self.busy.insert(at.clone());
             let (tx, gate, via, store) =
                 (self.tx.clone(), self.gate.clone(), self.via.clone(), PathBuf::from(self.s.path()));
+            let (role, told) = (self.role, self.mac.clone());
             std::thread::spawn(move || {
                 let mut ask = json!({ "op": "sessions_prompt", "session_id": x.id, "prompt": notice.text });
                 if let Some(mac) = &x.mac {
@@ -355,7 +364,7 @@ impl Notifier {
                 // Looked at last, when Allele has already answered and only the notice itself is left to send.
                 let (outcome, why) = tell(&via, &ask, |send| {
                     let open = look(&gate);
-                    *open && !Store::switched_off(&store) && send()
+                    *open && !Store::switched_off(&store) && this_mac(role, &via, told.as_ref()).is_ok() && send()
                 });
                 let _ = tx.send(Sent { at, agent, mark: notice.mark, again, outcome, why });
             });
@@ -573,6 +582,7 @@ mod tests {
     use crate::store::{Agent, NewEntry};
     use std::os::unix::net::UnixListener;
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::sync::Mutex;
 
     /// Plays Allele: its sessions, what it answers to a prompt, and what was typed.
@@ -738,6 +748,37 @@ mod tests {
         fn quiet_for(&self, seconds: u64) {
             std::thread::sleep(Duration::from_secs(seconds));
             assert_eq!(self.allele.typed(), []);
+        }
+    }
+
+    #[test]
+    fn nothing_is_sent_through_allele_once_this_mac_has_the_records() {
+        // How often `mac.json` is still missing when it is looked at. Each of the three looks has to be enough.
+        static MISSING: AtomicUsize = AtomicUsize::new(0);
+        fn role() -> Res<Option<Mac>> {
+            let missing = MISSING.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok();
+            Ok((!missing).then(|| Mac { id: "a".repeat(64), name: "Tower".into() }))
+        }
+        for missing in 0..4 {
+            let mut t = Setting::new();
+            let (one, _) = (t.agent(ONE), t.agent(TWO));
+            t.allele.set(&[(TWO, "deliverable_now"), ("33333333-cccc", "deliverable_now")]);
+            t.say(&one, "which oven?");
+            std::thread::sleep(Duration::from_secs(4));
+            set(&t.gate, true);
+            let s = Store::at(t.dir.path().join("f.db")).unwrap();
+            let mut n = Notifier::new(s, Via::Allele(t.dir.path().join("a.sock")), t.gate.clone());
+            n.role = role;
+            MISSING.store(missing, SeqCst);
+            assert_eq!(n.round().is_err(), missing < 2, "{missing}");
+            assert_eq!(t.allele.came("sessions_list"), missing.min(1), "{missing}");
+            let agents = t.s.who(None).unwrap()["agents"].as_array().unwrap().len();
+            assert_eq!(agents, if missing < 2 { 2 } else { 3 }, "{missing}: nobody new is written down");
+            if missing >= 2 {
+                let sent = n.rx.recv_timeout(Duration::from_secs(20)).unwrap();
+                assert_eq!(sent.outcome == Outcome::Told, missing == 3, "{missing}");
+            }
+            assert_eq!(t.allele.typed().len(), usize::from(missing == 3), "{missing}");
         }
     }
 
