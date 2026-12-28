@@ -1195,11 +1195,11 @@ fn version_7_changes_no_row_and_going_back_to_6_keeps_everything_but_the_macs() 
 }
 
 /// The Floor as it was released before this one. The tests that need it are run by
-///     FLOOR_BEFORE=/path/to/floor-0.7.0 cargo test --test macs -- --ignored
+///     FLOOR_BEFORE=/path/to/floor-0.8.0 cargo test --test macs -- --ignored
 fn floor_before() -> String {
-    let bin = std::env::var("FLOOR_BEFORE").expect("FLOOR_BEFORE names a Floor 0.7.0");
+    let bin = std::env::var("FLOOR_BEFORE").expect("FLOOR_BEFORE names a Floor 0.8.0");
     let o = Command::new(&bin).arg("--version").output().unwrap();
-    assert!(text(&o).starts_with("floor 0.7.0"), "{}", text(&o));
+    assert!(text(&o).starts_with("floor 0.8.0"), "{}", text(&o));
     bin
 }
 
