@@ -576,6 +576,7 @@ impl Site {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::NewEntry;
 
     fn site(address: Option<&str>) -> (Site, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -685,6 +686,108 @@ mod tests {
         assert_eq!((a.code, a.header), ("503 Service Unavailable", Some(("Retry-After", "5".into()))));
         s.handle(Event::Line(json!({ "changes": true, "unknown": 1 })), &channel().0);
         assert_eq!(post(&mut s, "/reopen", own.0, own.1, &c, "{\"id\":1}").code, "200 OK");
+    }
+
+    /// Every request that is not a GET or a HEAD, as `METHOD /path`, read from the arms that answer them above.
+    fn changes() -> Vec<String> {
+        let code = include_str!("serve.rs");
+        let from = code.find("\n    fn answer(").expect("where the requests are answered");
+        let code = &code[from..from + code[from..].find("\n    fn way_in(").expect("where that ends")];
+        let words = |s: &str| s.split('"').skip(1).step_by(2).map(str::to_string).collect::<Vec<_>>();
+        // Only words in quotation marks. A name in their place could be any path.
+        let plain = |s: &str| {
+            s.split(" | ").all(|w| w.len() > 2 && w.matches('"').count() == 2 && w.starts_with('"') && w.ends_with('"'))
+        };
+        let (mut all, mut paths) = (vec![], 0);
+        for line in code.lines() {
+            let Some(arm) = line.trim().strip_prefix('(').filter(|l| l.contains(" => ")) else { continue };
+            let arm = arm.split_once(") =>").or(arm.split_once(") if ")).and_then(|(arm, _)| arm.split_once(", "));
+            let (method, path) = arm.unwrap_or_else(|| panic!("this does not read {line}"));
+            let changes: Vec<_> = words(method).into_iter().filter(|m| m != "GET" && m != "HEAD").collect();
+            assert!(plain(method) && (plain(path) || path == "_" && changes.is_empty()), "this does not read {line}");
+            for path in words(path) {
+                paths += 1;
+                all.extend(changes.iter().map(|m| format!("{m} {path}")));
+            }
+        }
+        assert_eq!(paths, code.matches("\"/").count(), "a path is answered in a way that this does not read");
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn the_list_of_the_pages_changes_is_the_one_in_the_code() {
+        // Millryte compares this file with its own list of what a joined Mac may send.
+        assert_eq!(include_str!("../docs/page-changes.txt"), changes().join("\n") + "\n", "bring the file up to date");
+    }
+
+    /// Everything in every table.
+    fn rows(s: &Site) -> Vec<String> {
+        let c = rusqlite::Connection::open(s.store.path()).unwrap();
+        let mut q = c.prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").unwrap();
+        let tables: Vec<String> = q.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        let mut all = vec![];
+        for t in tables {
+            let mut q = c.prepare(&format!("SELECT * FROM \"{t}\"")).unwrap();
+            let n = q.column_count();
+            let line = |r: &rusqlite::Row| (0..n).map(|i| r.get::<_, rusqlite::types::Value>(i)).collect();
+            let found =
+                q.query_map([], line).unwrap().map(|r: rusqlite::Result<Vec<_>>| format!("{t}: {:?}", r.unwrap()));
+            all.extend(found);
+        }
+        all
+    }
+
+    /// Millryte tells a page on another Mac that nothing was done when it knows only that the answer was one of these.
+    /// The Floor gives no 401 and no 413.
+    #[test]
+    fn a_403_and_a_415_never_come_after_a_write() {
+        let (mut s, _d) = site(Some("http://floor.localhost:4777"));
+        s.role = || Ok(Some(Mac { id: caller::tests::TOWER.into(), name: "Tower".into() }));
+        let me = s.store.join("test", Some("bakery"), "oven", &[]).and_then(|_| s.store.me("test")).unwrap();
+        for body in ["open", "closed"] {
+            s.store.post(&me, NewEntry { kind: "say", body: body.into(), ..Default::default() }).unwrap();
+        }
+        s.store.close(2, "the user", "done").unwrap();
+        let (host, origin) = ("floor.localhost:4777", "http://floor.localhost:4777");
+        let from = json!({ "format": 1, "mac": caller::tests::LAPTOP, "mac_name": "Laptop", "here": false });
+        let from = format!("\r\n{}: {from}", caller::HEADER);
+        // The first request of all notes which Mac has the records. That is no change that somebody asked for.
+        let signed_in = cookie(&mut s, host, origin) + &from;
+        for line in include_str!("../docs/page-changes.txt").lines() {
+            let (method, path) = line.split_once(' ').unwrap();
+            let id = if path == "/close" { 1 } else { 2 };
+            let link = s.new_link(BY_HAND).unwrap();
+            let body = json!({ "id": id, "why": "done", "token": link, "unsent": true }).to_string();
+            let mut ask = |host: &str, origin: &str, kind: &str, more: &str, body: &str| {
+                let head = format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nContent-Type: {kind}{more}"
+                );
+                let before = (rows(&s), s.links.len(), s.cookies.len(), s.unsent);
+                let code = s.answer(&head, body).code;
+                (code, before == (rows(&s), s.links.len(), s.cookies.len(), s.unsent))
+            };
+            let refused = ("403 Forbidden", true);
+            assert_eq!(ask(host, "http://elsewhere.test", "application/json", &signed_in, &body), refused, "{line}");
+            assert_eq!(ask("elsewhere.test", origin, "application/json", &signed_in, &body), refused, "{line}");
+            assert_eq!(ask("127.0.0.1:4777", origin, "application/json", &signed_in, &body), refused, "{line}");
+            let kind = ask(host, origin, "text/plain", &signed_in, &body);
+            assert_eq!(kind, ("415 Unsupported Media Type", true), "{line}");
+            match path {
+                "/sign-in" => assert_eq!(ask(host, origin, "application/json", &from, "{}"), refused, "{line}"),
+                // It needs no sign-in.
+                "/use" => {}
+                _ => assert_eq!(ask(host, origin, "application/json", &from, &body), refused, "{line}"),
+            }
+            // An error of the store can come after a write, so it is neither of the two.
+            if path == "/close" {
+                let none = body.replace("\"id\":1", "\"id\":99");
+                assert_eq!(ask(host, origin, "application/json", &signed_in, &none).0, "400 Bad Request", "{line}");
+            }
+            // The same request does change something once nothing is wrong with it. So this test would see it.
+            let (code, unchanged) = ask(host, origin, "application/json", &signed_in, &body);
+            assert!(code.starts_with("20") && !unchanged, "{line}: {code}");
+        }
     }
 
     #[test]

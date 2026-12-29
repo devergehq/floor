@@ -13,7 +13,15 @@ article button,article input{min-height:38px;padding:0 12px;border:1px solid var
 let pick='',data,last='',shown='',asked=0,seen=0,missed=0;const $=i=>document.getElementById(i),E=(t,x,c)=>{const e=document.createElement(t);e.textContent=x;if(c)e.className=c;return e};
 const when=s=>new Date(s.replace(' ','T')+'Z').toLocaleString();
 const send=(u,b,o)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b),...o});
-async function post(u,b){const r=await send(u,b);if(!r.ok)throw Error(await r.text())}
+// On a Mac that gets its records from another one, Millryte answers here itself when the Floor cannot. Its text says all that is
+// known, also what became of a change, so it is shown as it is.
+const says=r=>r.headers.has('Millryte-Says');
+// `may`: what has to be said from then on, because this one was done or may have been.
+const unknown='It is not known whether this was done. Load the page again and look.';
+// Nothing is known without an answer, or if something in between gave up waiting for one: 502 and 504, which the Floor never says.
+async function post(u,b){let w='unknown',x;try{const r=await send(u,b);if(r.ok&&!says(r))return;
+w=r.headers.get('Millryte-Says')||([502,504].includes(r.status)?'unknown':'not_done');x=Error(await r.text())}catch(e){x=e;if(w=='done')w='unknown'}
+if(w=='done')x.may=x.message;else if(!['not_done','no_right','unreachable'].includes(w))x.may=unknown;throw x}
 // The app updates when nobody is using a page. Typing and clicking are use, and a timer is not. At most once a minute,
 // so what changes in between is told when the minute is up. Text that was sent or cleared is told at once.
 const typed=()=>[...document.querySelectorAll('article input')].some(i=>i.value.trim());let told=0,unsent=false,later;
@@ -21,16 +29,19 @@ function tell(o){clearTimeout(later);later=0;told=Date.now();unsent=typed();send
 function used(){if(unsent&&!typed())return tell();const w=told+6e4-Date.now();if(w<=0)tell();else later||=setTimeout(tell,w)}
 for(const e of ['pointerdown','keydown','input'])addEventListener(e,used);
 addEventListener('pagehide',()=>{if(unsent){told=Date.now();unsent=false;send('/use',{unsent},{keepalive:true}).catch(()=>{})}});
+// Only the Floor knows whether this browser is signed in, maybe from an earlier link. So `said` waits for its next answer, in `state`.
 // The link's token leaves the address bar before anything else happens, so it does not stay in the history.
-let said='';async function signIn(){const t=/^#sign-in=([0-9a-f]{64})$/.exec(location.hash);if(!t)return;history.replaceState(null,'',location.pathname+location.search);
-try{const r=await send('/sign-in',{token:t[1]});said=r.ok?'':await r.text()}catch{said='The sign-in did not reach the Floor. Open a new link.'}}
-addEventListener('hashchange',()=>signIn().then(()=>{shown=last='';go()}));
+const again='You are not signed in. Open the Floor from the Millryte menu again. Until then, this page is read-only.';let said='';async function signIn(){const t=/^#sign-in=([0-9a-f]{64})$/.exec(location.hash);if(!t)return;history.replaceState(null,'',location.pathname+location.search);
+try{const r=await send('/sign-in',{token:t[1]});said=says(r)?again:r.ok?'':(await r.text()).trim()}catch{said='The sign-in did not reach the Floor. Open a new link.'}}
+// The timer does not wait for a sign-in, so the page may be there already without what came of it.
+const enter=()=>signIn().then(()=>{shown=last='';go()});addEventListener('hashchange',enter);
 // The top of the page: true also while a form is open and the threads are left as they are.
 function state(){$('s').replaceChildren(...(data.frozen.length?[E('b','Frozen: '+data.frozen.map(x=>x=='*'?'every project':x).join(', '))]:[]),...Object.entries(data.stats).filter(([,v])=>v).map(([k,v])=>E('span',v+' '+k)));
-$('m').textContent=!data.signed_in?(said?said[0].toUpperCase()+said.slice(1)+'. ':'')+'Read-only. To close and reopen threads, '+(data.from_app?'open the Floor from the Millryte menu.':'run floor serve in your own terminal and open the sign-in link it prints.')
+$('m').textContent=!data.signed_in?said==again?again:(said?said[0].toUpperCase()+said.slice(1)+(said.endsWith('.')?' ':'. '):'')+'Read-only. To close and reopen threads, '+(data.from_app?'open the Floor from the Millryte menu.':'run floor serve in your own terminal and open the sign-in link it prints.')
 :data.changes?'':'Updating. Threads can be closed and reopened again in a moment.'}
-// Sends a change. If it is refused, what was typed stays and the reason shows beside it.
-const act=(u,b,k,e,done)=>async()=>{k.disabled=true;e.textContent='';try{await post(u,b());done?.();last='';go()}catch(x){e.textContent=x.message}k.disabled=false};
+// Sends a change. If it is refused, what was typed stays and the reason shows beside it. That nothing was done holds only for
+// this press, so it does not take the place of what is left open by an earlier one.
+const act=(u,b,k,e,done)=>{let may='';return async()=>{k.disabled=true;e.textContent='';try{await post(u,b());may='';done?.();last='';go()}catch(x){e.textContent=x.may?x.message:may||x.message;may=x.may||may}k.disabled=false}};
 function one(e,c){const a=E('div','',c);a.append(E('small',`#${e.id} · ${e.project}/${e.area}${e.mac?' on '+e.mac:''} · ${when(e.created_at)}${e.kind!='say'&&e.kind!='reply'?' · '+e.kind:''}${e.item?' · '+e.item:''}${e.supersedes?' replaces '+e.supersedes:''}`),E('p',e.body));if(e.lesson)a.firstChild.append(E('b',' · Lesson','u'));
 if(e.evidence)a.append(E('small','Evidence: '+e.evidence));if(e.reason)a.append(E('p','Sent to '+e.reason).cloneNode(true));for(const u of e.useful)a.append(E('p','Useful to '+u,'u'));return a}
 function draw(){const item=(k,n,d)=>{const b=E('button',n);b.append(E('small',d));b.setAttribute('aria-pressed',pick==k);b.onclick=()=>{pick=k;draw();used()};return b};
@@ -47,8 +58,8 @@ const back=()=>{i.remove();k.replaceWith(b);er.textContent='';used()};k.onclick=
 i.onkeydown=e=>{if(e.key=='Enter')k.click();if(e.key=='Escape')back()};b.replaceWith(i,k);i.focus()};a.append(b,er)}return a}));
 if(!th.length)$('w').append(E('p','Nothing here yet.'))}
 // An answer that comes after a newer one is old news. One missed answer is not worth a word: a restart is that short.
-async function go(){const n=++asked;try{const r=await fetch('/wall'),t=await r.text();if(!r.ok)throw 0;if(n<seen)return;seen=n;missed=0;
+async function go(){const n=++asked;let why='';try{const r=await fetch('/wall'),t=await r.text();if(says(r))why=t;if(why||!r.ok)throw 0;if(n<seen)return;seen=n;missed=0;
 if(t!=shown){data=JSON.parse(t);state();shown=t}if(t!=last&&!document.querySelector('article input')){last=t;draw()}}
-catch{if(n<seen||(++missed<2&&data))return;shown='';$('s').textContent='Not connected. '+(data?.from_app?'The Floor will be back in a moment.':'Is floor serve still running?')}}
-signIn().then(go);setInterval(go,3000)
+catch{if(n<seen||(++missed<2&&data))return;shown='';$('s').textContent=why||'Not connected. '+(data?.from_app?'The Floor will be back in a moment.':'Is floor serve still running?')}}
+enter();setInterval(go,3000)
 </script></html>

@@ -88,6 +88,10 @@ was done. A tool that is gone says what to use instead. An argument that a tool 
 `cargo test --test tools` holds this. When you raise the version or change a tool, run `SAVE_TOOLS=1 cargo test --test tools`
 and commit the new list in `tests/tools`. Never change the list of a version that is out.
 
+`docs/page-changes.txt` lists the page's requests that can change something. Millryte lets only those through from a joined
+Mac, so a new one goes into that file, and a test fails until it does. `node tests/page.mjs` tries the page in Chrome,
+without a window.
+
 ## Licence
 
 Copyright © 2026 Deverge Consulting Pty Ltd and contributors, under the [Apache License 2.0](LICENSE).

@@ -1,0 +1,4 @@
+POST /close
+POST /reopen
+POST /sign-in
+POST /use
