@@ -63,7 +63,7 @@ await js(`window.texts = []; new MutationObserver(() => texts.push(${label} + '|
   window.fail = 0; window.hold = false; window.real = fetch; window.instead = {}; window.sent = []
   window.fetch = async (u, o) => { sent.push(u); const i = instead[u]
     if (i) { if (i.once) delete instead[u]; if (i.down) throw Error('down')
-      return new Response(i.text, { status: i.status, headers: i.word ? { 'Millryte-Says': i.word } : {} }) }
+      return new Response(i.cut ? new ReadableStream({ start: c => c.error(Error('cut')) }) : i.text, { status: i.status, headers: i.word ? { 'Millryte-Says': i.word } : {} }) }
     if (u != '/wall') return real(u, o); if (fail > 0) { fail--; throw Error('down') }
     const r = await real(u, o); if (hold) { hold = false; await new Promise(ok => window.release = ok) } return r }; 0`)
 
@@ -155,12 +155,13 @@ for (const [word, status] of words) {
 await sleep(3500)
 check('and none is sent again by itself', await js(`sent.filter(u => u == '/close').length`) === words.length)
 
-const pressed = async a => { await js('sent.length = 0'); await answers('/close', a); await press('Close it'); await until(`sent.includes('/close') && ${canPress('Close it')}`); return js(alert) }
+const pressed = async (a, path = '/close', name = 'Close it') => { await js('sent.length = 0'); await answers(path, a); await press(name); await until(`sent.includes('${path}') && ${canPress(name)}`); return js(alert) }
 const says = (word, status) => ({ word, status, text: text(word) }), refused = says('not_done', 502)
 const open = 'It is not known whether this was done. Load the page again and look.'
-for (const [first, then] of [[says('unknown', 502), open], [says('a_new_word', 502), open], [{ down: true }, open], [says('done', 502), text('done')]]) {
+for (const [first, then] of [[says('unknown', 502), open], [says('a_new_word', 502), open], [{ down: true }, open], [says('done', 502), text('done')],
+  [{ ...says('done', 502), cut: true }, open], [{ status: 502, text: 'Bad gateway' }, open], [{ status: 504, text: 'Time is up' }, open]]) {
   await form(); await pressed(first)
-  check(`a refusal after ${first.word || 'no answer'} does not say that nothing was done`, await pressed(refused) === then && await pressed({ status: 403, text: 'No.' }) === then)
+  check(`a refusal after ${first.word || first.status || 'no answer'}${first.cut ? ' that breaks off' : ''} does not say that nothing was done`, await pressed(refused) === then && await pressed({ status: 403, text: 'No.' }) === then)
 }
 await form(); await pressed(says('unknown', 502))
 check('and one that was done after all says so', await pressed(says('done', 502)) === text('done'))
@@ -176,7 +177,11 @@ check('and once signed in again the page says so, with its form still open', awa
 
 await press('Close it')
 check('and the thread closes with the text that was kept', await until(`/my reason/.test(document.querySelector('main').textContent)`) && origin == await js('location.origin'))
-await answers('/reopen', { word: 'not_done', status: 502, text: text('not_done') }); await until(canPress('Reopen')); await press('Reopen')
+await until(canPress('Reopen'))
+// Without new threads the button stays the same one, also after a press that went through.
+await answers('/wall', { down: true }); await pressed(says('unknown', 502), '/reopen', 'Reopen'); await pressed({ status: 200, text: '{}' }, '/reopen', 'Reopen')
+check('after a press that went through, a refusal is about its own press again', await pressed(refused, '/reopen', 'Reopen') === text('not_done'))
+await asBefore('/wall'); await until(`/thread/.test(${top}) && ${alert} === ''`); await answers('/reopen', refused); await press('Reopen')
 check('Reopen shows what Millryte says too', await until(`${alert} === ${JSON.stringify(text('not_done'))} && ${canPress('Reopen')}`))
 await asBefore('/reopen'); await press('Reopen')
 check('and works when it is pressed again', await until(canPress('Close thread')))
