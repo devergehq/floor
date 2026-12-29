@@ -694,14 +694,20 @@ mod tests {
         let from = code.find("\n    fn answer(").expect("where the requests are answered");
         let code = &code[from..from + code[from..].find("\n    fn way_in(").expect("where that ends")];
         let words = |s: &str| s.split('"').skip(1).step_by(2).map(str::to_string).collect::<Vec<_>>();
+        // Only words in quotation marks. A name in their place could be any path.
+        let plain = |s: &str| {
+            s.split(" | ").all(|w| w.len() > 2 && w.matches('"').count() == 2 && w.starts_with('"') && w.ends_with('"'))
+        };
         let (mut all, mut paths) = (vec![], 0);
         for line in code.lines() {
-            let arm = line.trim().strip_prefix('(').and_then(|l| l.split_once(") =>"));
-            let Some((method, path)) = arm.and_then(|(arm, _)| arm.split_once(", ")) else { continue };
+            let Some(arm) = line.trim().strip_prefix('(').filter(|l| l.contains(" => ")) else { continue };
+            let arm = arm.split_once(") =>").or(arm.split_once(") if ")).and_then(|(arm, _)| arm.split_once(", "));
+            let (method, path) = arm.unwrap_or_else(|| panic!("this does not read {line}"));
+            let changes: Vec<_> = words(method).into_iter().filter(|m| m != "GET" && m != "HEAD").collect();
+            assert!(plain(method) && (plain(path) || path == "_" && changes.is_empty()), "this does not read {line}");
             for path in words(path) {
-                assert!(!words(method).is_empty(), "{path} is for every method, so its line cannot be made");
                 paths += 1;
-                all.extend(words(method).iter().filter(|m| *m != "GET" && *m != "HEAD").map(|m| format!("{m} {path}")));
+                all.extend(changes.iter().map(|m| format!("{m} {path}")));
             }
         }
         assert_eq!(paths, code.matches("\"/").count(), "a path is answered in a way that this does not read");
@@ -772,6 +778,11 @@ mod tests {
                 // It needs no sign-in.
                 "/use" => {}
                 _ => assert_eq!(ask(host, origin, "application/json", &from, &body), refused, "{line}"),
+            }
+            // An error of the store can come after a write, so it is neither of the two.
+            if path == "/close" {
+                let none = body.replace("\"id\":1", "\"id\":99");
+                assert_eq!(ask(host, origin, "application/json", &signed_in, &none).0, "400 Bad Request", "{line}");
             }
             // The same request does change something once nothing is wrong with it. So this test would see it.
             let (code, unchanged) = ask(host, origin, "application/json", &signed_in, &body);

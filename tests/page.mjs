@@ -16,7 +16,7 @@ const kids = [], results = []
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 const line = (stream, re) => new Promise(done => { let s = ''; stream.on('data', d => { s += d; const m = s.match(re); if (m) done(m[1]) }) })
 const finish = code => { kids.forEach(k => k.kill()); setTimeout(() => { try { rmSync(dir, { recursive: true, force: true }) } catch {} process.exit(code) }, 500) }
-setTimeout(() => { console.log('TIMED OUT'); finish(1) }, 120000)
+setTimeout(() => { console.log('TIMED OUT'); finish(1) }, 150000)
 const check = (name, ok) => { results.push(!!ok); console.log(ok ? 'ok  ' : 'FAIL', name) }
 
 execFileSync(bin, ['join', '--project', 'p', '--area', 'a'], { env })
@@ -47,6 +47,8 @@ const attach = async t => {
 }
 const tabs = async (path = '', o) => (await fetch(`http://127.0.0.1:${debug}/json${path}`, o)).json()
 const { send, js, until } = await attach((await tabs()).find(t => t.type == 'page'))
+// A new tab hides this one, and in a tab that is hidden for long Chrome lets a timer run only once a minute.
+const front = () => send('Page.bringToFront')
 const elsewhere = async url => attach(await tabs('/new?' + encodeURIComponent(url), { method: 'PUT' }))
 
 const label = `document.querySelector('#m').textContent`, top = `document.querySelector('#s').textContent`
@@ -71,9 +73,9 @@ check('after a restart it says read-only', await until(readOnly))
 check('and keeps what was typed', await js(typed) == 'my reason')
 
 // What Millryte says in the Floor's place, by its word. The last word is one that this page does not know. The texts have
-// what would be a tag in HTML, and one word comes with a status that is no error.
+// what would be a tag in HTML and end with a line break, as Millryte's do. One word comes with a status that is no error.
 const words = [['unreachable', 503], ['not_done', 503], ['done', 502], ['unknown', 502], ['no_right', 403], ['a_new_word', 200]]
-const text = word => `Tower <b>says</b> ${word}. Look again.`
+const text = word => `Tower <b>says</b> ${word}. Look again.\n`
 const answers = (path, a) => js(`instead['${path}'] = ${JSON.stringify(a)}; 0`), asBefore = path => js(`delete instead['${path}']`)
 const link0 = async () => { await js(`document.querySelector('#m').textContent = ''; location.hash = 'sign-in=' + '0'.repeat(64)`); await until(readOnly); return js(label) }
 const notSignedIn = 'You are not signed in. Open the Floor from the Millryte menu again. Until then, this page is read-only.'
@@ -89,15 +91,31 @@ check('and as long as the Floor cannot be asked, only what Millryte says', await
 await asBefore('/wall')
 await answers('/sign-in', { down: true })
 check('one that nobody answers says that', (await link0())?.startsWith('The sign-in did not reach the Floor. Open a new link. Read-only.'))
+await answers('/sign-in', { status: 400, text: text('nothing') })
+check('one without a word is shown with one full stop', (await link0())?.startsWith('Tower <b>says</b> nothing. Look again. Read-only.'))
 await asBefore('/sign-in')
 check('and one that the Floor refuses says why', (await link0())?.startsWith('That sign-in link was used already or is too old. Read-only.'))
+
+// The same in a new tab, when the answer to the sign-in comes after the page has asked for the threads by itself.
+const slow = async instead => {
+  const tab = await attach(await tabs('/new?about:blank', { method: 'PUT' })); await tab.send('Page.enable')
+  await tab.send('Page.addScriptToEvaluateOnNewDocument', { source: `window.walls = 0; const real = fetch
+    window.fetch = async (u, o) => { if (u == '/wall') walls++; if (u != '/sign-in') return real(u, o)
+      const r = ${instead}; await new Promise(ok => window.release = ok); return r }` })
+  await tab.send('Page.navigate', { url: `${origin}/#sign-in=${'0'.repeat(64)}` })
+  const early = await tab.until(`window.release && walls && ${readOnly}`), before = await tab.js(label)
+  await tab.js('release()'); await tab.until(`${label} !== ${JSON.stringify(before)}`, 2000)
+  const after = await tab.js(label); await tab.send('Page.close'); return early && after
+}
+check('a late answer of Millryte to a sign-in in a new tab: open the page again', await slow(`new Response('x', { status: 502, headers: { 'Millryte-Says': 'unknown' } })`) === notSignedIn)
+check('and a late refusal by the Floor says why', String(await slow('await real(u, o)')).startsWith('That sign-in link was used already or is too old. Read-only.'))
 
 // An answer from before the sign-in, that arrives after it.
 await js('hold = true'); await until('!!window.release')
 const other = await elsewhere(link)
 check('the new link signs in another tab', await other.until(signedIn) && await other.until(`!!document.querySelector('article button')`))
 check('and the open page no longer says read-only, with its form still open', await until(signedIn) && await js(typed) == 'my reason')
-await js(`texts.length = 0; release()`); await sleep(1000)
+await front(); await js(`texts.length = 0; release()`); await sleep(1000)
 check('a late answer from before does not bring it back', !(await js(`texts.some(t => /read-only/i.test(t))`)) && await js(signedIn))
 
 await answers('/sign-in', { word: 'unknown', status: 502, text: text('unknown') })
@@ -126,14 +144,35 @@ check('and the page keeps asking, and comes back with what was typed', await unt
 const alert = `document.querySelector('article [role=alert]').textContent`
 const press = name => js(`[...document.querySelectorAll('article button')].find(b => b.textContent == '${name}').click()`)
 const canPress = name => `[...document.querySelectorAll('article button')].some(b => b.textContent == '${name}' && !b.disabled)`
+// A new form each time: what one press leaves open is still said after the next one.
+const form = () => js(`document.querySelector('article input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+  ;[...document.querySelectorAll('article button')].find(b => b.textContent == 'Close thread').click(); document.querySelector('article input').value = 'my reason'; 0`)
 await js('sent.length = 0')
 for (const [word, status] of words) {
-  await answers('/close', { word, status, text: text(word) }); await press('Close it')
+  await form(); await answers('/close', { word, status, text: text(word) }); await press('Close it')
   check(`a change shows what Millryte says with ${word}, and keeps what was typed`, await until(`${alert} === ${JSON.stringify(text(word))} && ${canPress('Close it')}`) && await js(typed) == 'my reason')
 }
 await sleep(3500)
 check('and none is sent again by itself', await js(`sent.filter(u => u == '/close').length`) === words.length)
+
+const pressed = async a => { await js('sent.length = 0'); await answers('/close', a); await press('Close it'); await until(`sent.includes('/close') && ${canPress('Close it')}`); return js(alert) }
+const says = (word, status) => ({ word, status, text: text(word) }), refused = says('not_done', 502)
+const open = 'It is not known whether this was done. Load the page again and look.'
+for (const [first, then] of [[says('unknown', 502), open], [says('a_new_word', 502), open], [{ down: true }, open], [says('done', 502), text('done')]]) {
+  await form(); await pressed(first)
+  check(`a refusal after ${first.word || 'no answer'} does not say that nothing was done`, await pressed(refused) === then && await pressed({ status: 403, text: 'No.' }) === then)
+}
+await form(); await pressed(says('unknown', 502))
+check('and one that was done after all says so', await pressed(says('done', 502)) === text('done'))
+await form(); await pressed(refused)
+check('a refusal after a refusal gives its own reason', await pressed(says('no_right', 403)) === text('no_right'))
 await asBefore('/close')
+// The Floor refuses the second press itself, because its restart ended the sign-in. The top still says what to do.
+await form(); await pressed(says('unknown', 502)); await asBefore('/close'); await stop(server); [server, link] = await serve(port)
+await js('sent.length = 0'); await press('Close it'); await until(`sent.includes('/close') && ${canPress('Close it')}`)
+check('a refusal for want of a sign-in leaves that open too, and the top says read-only', await js(alert) === open && await until(readOnly) && await js(typed) == 'my reason')
+const third = await elsewhere(link); await third.until(`${signedIn} && !!document.querySelector('article button')`); await front()
+check('and once signed in again the page says so, with its form still open', await until(signedIn) && await js(typed) == 'my reason')
 
 await press('Close it')
 check('and the thread closes with the text that was kept', await until(`/my reason/.test(document.querySelector('main').textContent)`) && origin == await js('location.origin'))
