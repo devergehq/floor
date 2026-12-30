@@ -4,6 +4,7 @@
 //! cookie that scripts and other sites cannot use. The link goes to a terminal or to the Millryte app, never
 //! to an agent's shell. That stops an agent closing threads by accident or with one command. It does not stop
 //! a program that sets out to control the user's screen or browser.
+use crate::caller::{self, Caller, Mac};
 use crate::{app, link, notify, store::Refused, store::Store, update, Exit, Res};
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Read, Write};
@@ -85,14 +86,19 @@ pub fn run(store: Store, port: u16, name: Option<&str>) -> Res<()> {
 pub fn run_from_app() -> Res<()> {
     app::catch_term();
     let Some(start) = app::start()? else { return Ok(()) };
-    let store = Store::open().map_err(|e| if e.is::<Refused>() { Exit(78, e.to_string()).into() } else { e })?;
+    caller::still(start.mac.as_ref(), caller::records()?.as_ref())?;
+    let store =
+        Store::open_for_the_app().map_err(|e| if e.is::<Refused>() { Exit(78, e.to_string()).into() } else { e })?;
     let port = start.listeners[0].local_addr()?.port();
     let mut site = Site::new(store, port, start.hostname);
     site.trial = app::is_trial(&start.address);
     site.address = Some(start.address);
     site.changes = start.changes;
+    site.mac = start.mac;
+    // First, so that no session of this Mac is taken for one from afar.
+    site.had = Some(site.look_at_the_role()?.is_some());
     notify::set(&site.notices, start.changes && !site.trial);
-    notify::start(&site.notices);
+    notify::start(&site.notices, site.mac.as_ref());
     let (tx, rx) = channel();
     let ending = Ending::default();
     app::listen_to_the_app(&tx, &ending.begun)?;
@@ -232,6 +238,21 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim()))
 }
 
+/// The Mac and session a page request came from, if Millryte passed it on. Without the header it was made on this Mac.
+fn asked_by(head: &str) -> Result<Option<Caller>, String> {
+    let mut said = head
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case(caller::HEADER))
+        .map(|(_, v)| v.trim());
+    match (said.next(), said.next()) {
+        (None, _) => Ok(None),
+        (Some(v), None) => Caller::read(v).map(Some),
+        _ => Err("it is there twice".into()),
+    }
+}
+
 pub struct Answer {
     code: &'static str,
     kind: &'static str,
@@ -274,6 +295,14 @@ struct Site {
     /// Whether sessions may be told what is new.
     notices: notify::Gate,
     trial: bool,
+    /// This Mac, if it keeps the records for others too.
+    mac: Option<Mac>,
+    /// Whether the store has it.
+    noted: bool,
+    /// Whether it had the records at the start. Only when the app runs the page: the app starts it again.
+    had: Option<bool>,
+    /// Asked for each request: this Mac, if it does, and an error if it may have no store open.
+    role: fn() -> Res<Option<Mac>>,
     /// Links that still work, in memory only, and when each stops.
     links: Vec<(String, Duration)>,
     clock: Box<dyn Fn() -> Duration>,
@@ -292,6 +321,10 @@ impl Site {
             changes: true,
             notices: notify::Gate::default(),
             trial: false,
+            mac: None,
+            noted: false,
+            had: None,
+            role: caller::records,
             links: vec![],
             clock: Box::new(clock),
             cookies: vec![],
@@ -314,6 +347,8 @@ impl Site {
             Event::Line(v) => {
                 if let Some(on) = v["changes"].as_bool() {
                     self.changes = on && !self.trial;
+                    // If this Mac has another role or id by now, the next request says so.
+                    let _ = self.look_at_the_role();
                     notify::set(&self.notices, self.changes);
                 }
                 if let Some(ticket) = v["open"].as_str() {
@@ -354,7 +389,48 @@ impl Site {
             .any(|(k, v)| k == COOKIE && self.cookies.iter().any(|c| same(c, v)))
     }
 
+    /// This Mac as `mac.json` has it now. The start line's name is as old as this program, so it counts only without.
+    fn look_at_the_role(&mut self) -> Res<Option<Mac>> {
+        let own = (self.role)()?;
+        caller::still(self.mac.as_ref(), own.as_ref())?;
+        if let Some(had) = self.had {
+            caller::same_role(had, own.as_ref())?;
+        }
+        if own.is_some() && own != self.mac {
+            (self.mac, self.noted) = (own.clone(), false);
+        }
+        self.note_mac();
+        Ok(own)
+    }
+
+    /// Tells the store that this Mac has the records, so that rows from before get the right one after a move. Not
+    /// while changes are off: the store may still be put back. If it fails, the next request tries again.
+    fn note_mac(&mut self) {
+        let Some(mac) = self.mac.as_ref().filter(|_| self.changes && !self.noted) else { return };
+        match self.store.note(mac, true) {
+            Ok(()) => self.noted = true,
+            Err(e) => app::note(&format!("this Mac could not be noted in the store: {e}. Trying again")),
+        }
+    }
+
     fn answer(&mut self, head: &str, body: &str) -> Answer {
+        // Who asks changes nothing here, because no change on this page is a sign-off. One that says it and cannot be
+        // understood is refused all the same, and never taken for this Mac.
+        let bad = |e| {
+            let why = format!("the header {} does not say who is asking: {e}. Nothing was done", caller::HEADER);
+            Answer::text("400 Bad Request", why)
+        };
+        let by = match asked_by(head) {
+            Ok(by) => by,
+            Err(e) => return bad(e),
+        };
+        let own = match self.look_at_the_role() {
+            Ok(own) => own,
+            Err(e) => return Answer::text("503 Service Unavailable", e.to_string()),
+        };
+        if let Some(Err(e)) = by.map(|c| c.held_to(own.as_ref())) {
+            return bad(e);
+        }
         let mut first = head.lines().next().unwrap_or("").split(' ');
         let (method, target) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
         let host = header(head, "host").unwrap_or("");
@@ -479,7 +555,11 @@ impl Site {
             "pid": std::process::id(), "safe_mode": update::safe_mode(), "changes": self.changes,
             "last_use": self.last_use, "unsent": self.unsent });
         match self.store.health() {
-            Ok(s) => {
+            Ok(mut s) => {
+                if self.mac.is_some() {
+                    v["old_rows_mac"] = s["old_rows_mac"].take();
+                }
+                s.as_object_mut().expect("an object").remove("old_rows_mac");
                 v["store"] = s;
                 Answer::json("200 OK", &v)
             }
@@ -496,11 +576,13 @@ impl Site {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::NewEntry;
 
     fn site(address: Option<&str>) -> (Site, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Site::new(Store::at(dir.path().join("f.db")).unwrap(), 4777, Some("app.floor.test".into()));
         s.address = address.map(str::to_string);
+        s.role = || Ok(None);
         (s, dir)
     }
 
@@ -604,6 +686,108 @@ mod tests {
         assert_eq!((a.code, a.header), ("503 Service Unavailable", Some(("Retry-After", "5".into()))));
         s.handle(Event::Line(json!({ "changes": true, "unknown": 1 })), &channel().0);
         assert_eq!(post(&mut s, "/reopen", own.0, own.1, &c, "{\"id\":1}").code, "200 OK");
+    }
+
+    /// Every request that is not a GET or a HEAD, as `METHOD /path`, read from the arms that answer them above.
+    fn changes() -> Vec<String> {
+        let code = include_str!("serve.rs");
+        let from = code.find("\n    fn answer(").expect("where the requests are answered");
+        let code = &code[from..from + code[from..].find("\n    fn way_in(").expect("where that ends")];
+        let words = |s: &str| s.split('"').skip(1).step_by(2).map(str::to_string).collect::<Vec<_>>();
+        // Only words in quotation marks. A name in their place could be any path.
+        let plain = |s: &str| {
+            s.split(" | ").all(|w| w.len() > 2 && w.matches('"').count() == 2 && w.starts_with('"') && w.ends_with('"'))
+        };
+        let (mut all, mut paths) = (vec![], 0);
+        for line in code.lines() {
+            let Some(arm) = line.trim().strip_prefix('(').filter(|l| l.contains(" => ")) else { continue };
+            let arm = arm.split_once(") =>").or(arm.split_once(") if ")).and_then(|(arm, _)| arm.split_once(", "));
+            let (method, path) = arm.unwrap_or_else(|| panic!("this does not read {line}"));
+            let changes: Vec<_> = words(method).into_iter().filter(|m| m != "GET" && m != "HEAD").collect();
+            assert!(plain(method) && (plain(path) || path == "_" && changes.is_empty()), "this does not read {line}");
+            for path in words(path) {
+                paths += 1;
+                all.extend(changes.iter().map(|m| format!("{m} {path}")));
+            }
+        }
+        assert_eq!(paths, code.matches("\"/").count(), "a path is answered in a way that this does not read");
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn the_list_of_the_pages_changes_is_the_one_in_the_code() {
+        // Millryte compares this file with its own list of what a joined Mac may send.
+        assert_eq!(include_str!("../docs/page-changes.txt"), changes().join("\n") + "\n", "bring the file up to date");
+    }
+
+    /// Everything in every table.
+    fn rows(s: &Site) -> Vec<String> {
+        let c = rusqlite::Connection::open(s.store.path()).unwrap();
+        let mut q = c.prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").unwrap();
+        let tables: Vec<String> = q.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        let mut all = vec![];
+        for t in tables {
+            let mut q = c.prepare(&format!("SELECT * FROM \"{t}\"")).unwrap();
+            let n = q.column_count();
+            let line = |r: &rusqlite::Row| (0..n).map(|i| r.get::<_, rusqlite::types::Value>(i)).collect();
+            let found =
+                q.query_map([], line).unwrap().map(|r: rusqlite::Result<Vec<_>>| format!("{t}: {:?}", r.unwrap()));
+            all.extend(found);
+        }
+        all
+    }
+
+    /// Millryte tells a page on another Mac that nothing was done when it knows only that the answer was one of these.
+    /// The Floor gives no 401 and no 413.
+    #[test]
+    fn a_403_and_a_415_never_come_after_a_write() {
+        let (mut s, _d) = site(Some("http://floor.localhost:4777"));
+        s.role = || Ok(Some(Mac { id: caller::tests::TOWER.into(), name: "Tower".into() }));
+        let me = s.store.join("test", Some("bakery"), "oven", &[]).and_then(|_| s.store.me("test")).unwrap();
+        for body in ["open", "closed"] {
+            s.store.post(&me, NewEntry { kind: "say", body: body.into(), ..Default::default() }).unwrap();
+        }
+        s.store.close(2, "the user", "done").unwrap();
+        let (host, origin) = ("floor.localhost:4777", "http://floor.localhost:4777");
+        let from = json!({ "format": 1, "mac": caller::tests::LAPTOP, "mac_name": "Laptop", "here": false });
+        let from = format!("\r\n{}: {from}", caller::HEADER);
+        // The first request of all notes which Mac has the records. That is no change that somebody asked for.
+        let signed_in = cookie(&mut s, host, origin) + &from;
+        for line in include_str!("../docs/page-changes.txt").lines() {
+            let (method, path) = line.split_once(' ').unwrap();
+            let id = if path == "/close" { 1 } else { 2 };
+            let link = s.new_link(BY_HAND).unwrap();
+            let body = json!({ "id": id, "why": "done", "token": link, "unsent": true }).to_string();
+            let mut ask = |host: &str, origin: &str, kind: &str, more: &str, body: &str| {
+                let head = format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nContent-Type: {kind}{more}"
+                );
+                let before = (rows(&s), s.links.len(), s.cookies.len(), s.unsent);
+                let code = s.answer(&head, body).code;
+                (code, before == (rows(&s), s.links.len(), s.cookies.len(), s.unsent))
+            };
+            let refused = ("403 Forbidden", true);
+            assert_eq!(ask(host, "http://elsewhere.test", "application/json", &signed_in, &body), refused, "{line}");
+            assert_eq!(ask("elsewhere.test", origin, "application/json", &signed_in, &body), refused, "{line}");
+            assert_eq!(ask("127.0.0.1:4777", origin, "application/json", &signed_in, &body), refused, "{line}");
+            let kind = ask(host, origin, "text/plain", &signed_in, &body);
+            assert_eq!(kind, ("415 Unsupported Media Type", true), "{line}");
+            match path {
+                "/sign-in" => assert_eq!(ask(host, origin, "application/json", &from, "{}"), refused, "{line}"),
+                // It needs no sign-in.
+                "/use" => {}
+                _ => assert_eq!(ask(host, origin, "application/json", &from, &body), refused, "{line}"),
+            }
+            // An error of the store can come after a write, so it is neither of the two.
+            if path == "/close" {
+                let none = body.replace("\"id\":1", "\"id\":99");
+                assert_eq!(ask(host, origin, "application/json", &signed_in, &none).0, "400 Bad Request", "{line}");
+            }
+            // The same request does change something once nothing is wrong with it. So this test would see it.
+            let (code, unchanged) = ask(host, origin, "application/json", &signed_in, &body);
+            assert!(code.starts_with("20") && !unchanged, "{line}: {code}");
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! `floor`: a message board for agents working side by side.
 mod app;
+mod caller;
 mod link;
 mod mcp;
 mod notify;
@@ -244,6 +245,10 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli, lock: Option<&Lock>) -> Res<()> {
+    if let Cmd::Mcp = cli.cmd {
+        return mcp::run();
+    }
+    caller::Caller::given()?;
     if let Cmd::Guide = cli.cmd {
         print!("{GUIDE}");
         return Ok(());
@@ -279,7 +284,6 @@ fn run(cli: Cli, lock: Option<&Lock>) -> Res<()> {
             return show(j, s.report(from)?);
         }
         Cmd::Serve { port, hostname, .. } => return serve::run(s, *port, hostname.as_deref()),
-        Cmd::Mcp => return mcp::run(s),
         _ => {}
     }
     let key = s.identity()?;
@@ -323,6 +327,9 @@ fn run(cli: Cli, lock: Option<&Lock>) -> Res<()> {
         Cmd::Inbox { wait, timeout } => {
             let start = Instant::now();
             let deadline = (timeout > 0).then(|| start + Duration::from_secs(timeout));
+            // First, so that what was lost wakes this one at once.
+            s.take_back(&me)?;
+            let wait = wait && !s.topics_were_lost(&me)?;
             let turn = if wait { s.start_waiting(&me)? } else { 0 };
             while wait && !s.wanted(&me)? && deadline.is_none_or(|d| Instant::now() < d) {
                 match rest(s, Duration::from_secs(1), deadline, lock)? {
@@ -348,6 +355,7 @@ const UPDATED: &str = "updated, start me again";
 fn rest(s: Store, how_long: Duration, deadline: Option<Instant>, lock: Option<&Lock>) -> Res<Option<Store>> {
     let Some(lock) = lock else {
         std::thread::sleep(how_long);
+        caller::records()?;
         return Ok(Some(s));
     };
     drop(s);

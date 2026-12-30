@@ -1,6 +1,6 @@
 //! The Floor as MCP tools: JSON-RPC, one message a line, on standard input and output.
 use crate::store::{By, NewEntry, Store};
-use crate::{render, Res};
+use crate::{render, Exit, Res};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
@@ -185,8 +185,30 @@ fn call(s: &mut Store, name: &str, a: &Value) -> Res<String> {
     Ok(render::text(&v, By::Tool))
 }
 
-pub fn run(mut s: Store) -> Res<()> {
-    s.by = By::Tool;
+/// The store for one call. An agent's connection lives for days, so each call asks anew who calls and whether this Mac
+/// may have a store open. On a Mac that was joined to another one meanwhile, the store is closed.
+fn ready(s: &mut Option<Store>) -> Res<&mut Store> {
+    match s.take() {
+        Some(mut open) => {
+            open.renew()?;
+            Ok(s.insert(open))
+        }
+        None => {
+            let mut open = Store::open()?;
+            open.by = By::Tool;
+            Ok(s.insert(open))
+        }
+    }
+}
+
+pub fn run() -> Res<()> {
+    let mut s = None;
+    if let Err(e) = ready(&mut s) {
+        // This is about who calls or which Mac this is, and each call says so. Anything else ends it, as ever.
+        if e.downcast_ref::<Exit>().is_none_or(|x| x.0 != 78) {
+            return Err(e);
+        }
+    }
     let mut out = std::io::stdout();
     for line in std::io::stdin().lock().lines() {
         let line = line?;
@@ -208,7 +230,9 @@ pub fn run(mut s: Store) -> Res<()> {
                     "ping" => Ok(json!({})),
                     "tools/list" => Ok(json!({ "tools": tools() })),
                     "tools/call" => {
-                        let (text, bad) = match call(&mut s, p["name"].as_str().unwrap_or(""), &p["arguments"]) {
+                        let (text, bad) = match ready(&mut s)
+                            .and_then(|s| call(s, p["name"].as_str().unwrap_or(""), &p["arguments"]))
+                        {
                             Ok(t) => (t, false),
                             Err(e) => (e.to_string(), true),
                         };
