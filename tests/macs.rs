@@ -400,6 +400,23 @@ fn a_known_session_that_joins_in_another_workspace_stays_with_its_agent() {
     }
 }
 
+/// Its session joined as the agent of that workspace. At home it is another one, and the workspace keeps its own.
+#[test]
+fn one_that_joined_in_another_workspace_takes_nothing_from_it_at_home() {
+    for (mac, name, here) in [(LAPTOP, "Laptop", false), (TOWER, "Tower", true)] {
+        let f = Floor::new();
+        let at = |workspace: &str, session: &str| {
+            let v = agent(mac, name, "bakery", session);
+            with(v, json!({"here":here,"workspace":workspace}))
+        };
+        f.ok(&at("bbbb2222", "aaaa1111"), &["join", "--area", "second"]);
+        for (who, area) in [(at("aaaa1111", "aaaa1111"), "aaaa1111"), (at("bbbb2222", "bbbb2222"), "second")] {
+            let said = f.ok(&who, &["brief"])["message"].as_str().unwrap().to_string();
+            assert!(said.starts_with(&format!("You are bakery/{area} on {name}.")), "{said}");
+        }
+    }
+}
+
 #[test]
 fn the_answer_to_join_names_the_mac() {
     let f = Floor::new();
@@ -504,10 +521,11 @@ fn outside_allele_an_agent_is_its_mac_and_session() {
 /// As Allele starts them: the workspace is the first 8 characters of the session's id.
 const S_ONE: &str = "aaaa1111-0000-4000-8000-000000000001";
 const S_TWO: &str = "bbbb2222-0000-4000-8000-000000000001";
+const S_FOUR: &str = "eeee4444-0000-4000-8000-000000000001";
 
-/// Three agents of a Mac that was alone: in Allele, in Allele but joined from another folder, and outside with a name.
-/// Each has read something and not something else.
-fn alone(f: &Floor) -> [Command; 3] {
+/// Four agents of a Mac that was alone: in Allele, in Allele but joined from another folder, outside with a name, and one
+/// like the second whose workspace was on the Floor before it joined. Each has read something and not something else.
+fn alone(f: &Floor) -> [Command; 4] {
     let one = |args: &[&str], folder: PathBuf, session: Option<&str>, name: Option<&str>| {
         let mut c = f.cmd(&[&["--json"], args].concat());
         c.current_dir(folder);
@@ -516,22 +534,28 @@ fn alone(f: &Floor) -> [Command; 3] {
         c
     };
     let (w1, w2, out) = (f.folder("bakery", "aaaa1111"), f.folder("bakery", "bbbb2222"), f.0.path().to_path_buf());
+    let w4 = f.folder("bakery", "eeee4444");
     let run = |i: usize, args: &[&str]| match i {
         0 => one(args, w1.clone(), Some(S_ONE), None),
         1 => one(args, out.clone(), Some(S_TWO), None),
-        _ => one(args, out.clone(), None, Some("bot")),
+        2 => one(args, out.clone(), None, Some("bot")),
+        _ => one(args, out.clone(), Some(S_FOUR), None),
     };
     answer(run(0, &["join", "--area", "one"]));
     answer(run(1, &["join", "--project", "bakery", "--area", "two"]));
     answer(run(2, &["join", "--project", "other", "--area", "three"]));
-    for i in 0..3 {
+    // As the notifier does it when it sees a session for the first time.
+    answer(one(&["brief"], w4.clone(), None, None));
+    answer(run(3, &["join", "--project", "bakery", "--area", "four"]));
+    for i in 0..4 {
         answer(run(i, &["say", &format!("first of {i}")]));
     }
-    for i in 0..3 {
+    for i in 0..4 {
         answer(run(i, &["inbox"]));
     }
-    answer(run(2, &["say", "unread by one and two"]));
-    [run(0, &["brief"]), one(&["brief"], w2, Some(S_TWO), None), run(2, &["brief"])]
+    answer(run(2, &["say", "unread by the others"]));
+    let in_its_own = |w, s| one(&["brief"], w, Some(s), None);
+    [run(0, &["brief"]), in_its_own(w2, S_TWO), run(2, &["brief"]), in_its_own(w4, S_FOUR)]
 }
 
 #[test]
@@ -550,8 +574,10 @@ fn agents_from_before_keep_their_name_posts_and_read_marks_when_the_mac_gets_oth
             // It joined from another folder. In its workspace it is known by that from now on.
             with(at_tower("bakery", "bbbb2222"), json!({"session":S_TWO})),
             with(at_tower("", ""), json!({"project":null,"workspace":null,"session":null,"agent":{"floor":"bot"}})),
+            with(at_tower("bakery", "eeee4444"), json!({"session":S_FOUR})),
         ];
-        for ((who, name), mut c) in objects.iter().zip(["bakery/one", "bakery/two", "other/three"]).zip(old) {
+        let names = ["bakery/one", "bakery/two", "other/three", "bakery/four"];
+        for ((who, name), mut c) in objects.iter().zip(names).zip(old) {
             let v = if by_object { f.ok(who, &["brief"]) } else { answer(c_ref(&mut c)) };
             assert!(
                 v["message"].as_str().unwrap().starts_with(&format!("You are {name} on Tower.")),
@@ -564,10 +590,40 @@ fn agents_from_before_keep_their_name_posts_and_read_marks_when_the_mac_gets_oth
         // An older Floor that still runs knows it by this.
         let key: String = f.one(&format!("SELECT key FROM sessions WHERE claude_id='{S_TWO}'"));
         assert_eq!(key, "allele:bakery/bbbb2222");
+        // Of two agents it is the one that joined, in another folder as well.
+        let away = with(objects[3].clone(), json!({"workspace":null,"project":null}));
+        let said = f.ok(&away, &["brief"])["message"].as_str().unwrap().to_string();
+        assert!(said.starts_with("You are bakery/four on Tower."), "{said}");
         // Also after /clear.
-        let cleared = with(objects[1].clone(), json!({"session":"s-new"}));
-        assert_eq!(bodies(&f.ok(&cleared, &["inbox"])), ["unread by one and two"]);
+        for (i, name) in [(1, "two"), (3, "four")] {
+            let cleared = with(objects[i].clone(), json!({"session":"s-new"}));
+            assert_eq!(bodies(&f.ok(&cleared, &["inbox"])), ["unread by the others"], "{name}");
+        }
         assert_eq!(f.one::<String>(ids), agents);
+    }
+}
+
+/// Allele starts it in its workspace, and it can call from another folder first.
+#[test]
+fn one_that_joined_from_another_folder_is_the_same_agent_in_its_workspace_on_each_mac() {
+    for (mac, name, here) in [(LAPTOP, "Laptop", false), (TOWER, "Tower", true)] {
+        for session in [S_FOUR, "66666666-0000-4000-8000-000000000001"] {
+            let f = Floor::new();
+            let who = with(agent(mac, name, "bakery", "eeee4444"), json!({"here":here,"session":S_FOUR}));
+            let away = with(who.clone(), json!({"workspace":null,"project":null}));
+            f.ok(&away, &["join", "--project", "bakery", "--area", "four"]);
+            let asker = agent(CABINET, "Cabinet", "bakery", "ffff5555");
+            f.ok(&asker, &["ask", "which oven?", "--to", "bakery/four"]);
+            // The second one after /clear: Allele's workspace is all that is left of the first.
+            let in_its_own = with(who, json!({"session":session}));
+            let said = f.ok(&in_its_own, &["brief"])["message"].as_str().unwrap().to_string();
+            assert!(said.starts_with(&format!("You are bakery/four on {name}.")), "{session}: {said}");
+            let agents = "SELECT count(*) FROM agents WHERE area<>'ffff5555'";
+            assert_eq!(f.one::<i64>(agents), 1, "{name} {session}");
+            assert_eq!(bodies(&f.ok(&in_its_own, &["inbox"])), ["which oven?"], "{name} {session}");
+            let said = f.ok(&away, &["brief"])["message"].as_str().unwrap().to_string();
+            assert!(said.starts_with(&format!("You are bakery/four on {name}.")), "{session}: {said}");
+        }
     }
 }
 
@@ -626,7 +682,7 @@ fn rows_from_before_belong_to_the_first_mac_whichever_kind_of_call_came_first_an
             let there = with(agent(mac, name, "bakery", "dddd4444"), json!({"here":true}));
             let v = f.ok(&there, &["report", "--after", "0"]);
             let macs: Vec<_> = v["entries"].as_array().unwrap().iter().map(|e| e["mac"].as_str().unwrap()).collect();
-            assert_eq!(macs, ["Tower", "Tower", "Tower", "Tower", "Laptop"], "{what}");
+            assert_eq!(macs, ["Tower", "Tower", "Tower", "Tower", "Tower", "Laptop"], "{what}");
         }
         // The one from before is still itself, now from afar.
         let far = with(at_tower("bakery", "aaaa1111"), json!({"here":false}));

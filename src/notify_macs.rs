@@ -216,6 +216,49 @@ impl Setting {
     }
 }
 
+/// `ONE` has two agents on this Mac: the one the notifier made of its workspace, and the one it joined as from another
+/// folder. It is told as the one that joined, and only what that one does not know.
+fn told_as_the_one_that_joined(on: &'static str) {
+    let mut t = Setting::new();
+    t.list(&[(on, "deliverable_now", "idle")]);
+    let (mac, before) =
+        if on == TOWER { (String::new(), String::new()) } else { (format!("mac:{on}/"), format!("{on}/")) };
+    let key = format!("{mac}claude:{ONE}");
+    let c = rusqlite::Connection::open(t.dir.path().join("f.db")).unwrap();
+    c.execute("INSERT INTO agents (key,project,area) VALUES (?1,'bakery','by-name')", [&key]).unwrap();
+    c.execute("INSERT INTO sessions VALUES (?1,?2)", [&format!("{before}{ONE}"), &key]).unwrap();
+    for body in ["old one", "old two"] {
+        let me = t.me(TOWER, TWO);
+        let to = vec!["by-name".to_string(), "9f2c1a7b".to_string()];
+        t.s.post(&me, NewEntry { kind: "ask", body: body.into(), to, ..Default::default() }).unwrap();
+    }
+    let joined = t.s.me(&key).unwrap();
+    t.s.inbox(&joined).unwrap();
+    // A post is told when it is 3 seconds old.
+    rest(4);
+    t.start();
+    t.looks(2);
+    rest(1);
+    assert_eq!(t.typed(), [], "it has read them");
+    let me = t.me(TOWER, TWO);
+    let to = vec!["by-name".to_string()];
+    t.s.post(&me, NewEntry { kind: "ask", body: "for you".into(), to, ..Default::default() }).unwrap();
+    t.until("the question to the one that joined", |w| w.typed.len() == 1);
+    let typed = t.typed();
+    assert_eq!((&*typed[0].0, &*typed[0].1), (on, ONE));
+    assert!(typed[0].2.contains("for you") && !typed[0].2.contains("old one"), "{}", typed[0].2);
+}
+
+#[test]
+fn a_session_with_two_agents_is_told_as_the_one_that_joined_on_the_first_mac() {
+    told_as_the_one_that_joined(TOWER);
+}
+
+#[test]
+fn a_session_with_two_agents_is_told_as_the_one_that_joined_on_another_mac() {
+    told_as_the_one_that_joined(LAPTOP);
+}
+
 fn rest(seconds: u64) {
     std::thread::sleep(Duration::from_secs(seconds));
 }

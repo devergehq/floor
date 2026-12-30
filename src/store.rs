@@ -702,13 +702,13 @@ impl Store {
     }
 
     /// The same for a caller that Millryte names. **An agent in Allele is known by its Mac and workspace and by nothing
-    /// else.** The session's id changes after `/clear`, and two Macs can have a folder of the same name.
+    /// else.** The session's id changes after `/clear`, and two Macs can have a folder of the same name. The one
+    /// exception is a session that joined before its workspace was known: see `key_of_workspace`.
     fn key_of(&self, c: &Caller) -> Res<String> {
         let first = self.is_first(c)?;
         let own = |what: &str, name: &str| own_key(c, first, what, name);
         match (&c.workspace, &c.session, &c.agent) {
-            (Some(w), _, _) if first => self.key_from_before(w, c),
-            (Some(w), _, _) => Ok(own("allele", w)),
+            (Some(w), _, _) => self.key_of_workspace(w, c),
             // One that went to another folder has no workspace there, and is still the one it was.
             (None, Some(s), _) => Ok(self.key_by_session(c, s)?.unwrap_or_else(|| own("claude", s))),
             (None, None, Some(a)) => Ok(own("name", a)),
@@ -725,31 +725,57 @@ impl Store {
         Ok(self.first_mac()?.map_or(c.here, |m| m == c.mac.id))
     }
 
-    /// On the first Mac the key has the project too, because it had before there were several.
-    fn key_from_before(&self, w: &str, c: &Caller) -> Res<String> {
-        let new = format!("allele:{}/{w}", c.project.as_deref().unwrap_or(""));
-        let known = |db: &Connection| {
-            let sql = "SELECT key FROM agents WHERE substr(key,1,7)='allele:' AND substr(key,instr(key,'/')+1)=?1
-                       ORDER BY key=?2 DESC,id LIMIT 1";
-            db.query_row(sql, [w, &new], |r| r.get::<_, String>(0)).optional()
+    /// The agent of a workspace on the caller's Mac. On the first Mac its key has the project too, because it had before
+    /// there were several, and the project may have got another name since.
+    ///
+    /// Allele names a workspace after the session that it starts there. That one may have joined from another folder,
+    /// under its own id, and then **the one that joined is the agent**. If the notifier had put the workspace on the
+    /// Floor before, there are two, and the workspace's own is left alone. Otherwise the one that joined keeps its name,
+    /// posts and marks, and from now on it is known by the workspace.
+    fn key_of_workspace(&self, w: &str, c: &Caller) -> Res<String> {
+        let first = self.is_first(c)?;
+        let new = match first {
+            true => format!("allele:{}/{w}", c.project.as_deref().unwrap_or("")),
+            false => own_key(c, false, "allele", w),
         };
-        if let Some(k) = known(&self.db)? {
-            return Ok(k);
-        }
-        // The workspace's own agent may have joined from another folder, under its session's id. It keeps its name, posts
-        // and marks, and from now on it is known by the workspace. Allele names a workspace after the session that it
-        // starts there, so any other session is a visitor and stays who it is.
-        let its_own = c.session.as_ref().filter(|s| s.len() == 36 && s.get(..8) == Some(w));
-        let old = its_own.map(|s| own_key(c, true, "claude", s));
-        if let Some(old) = old {
-            let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-            if let Some(k) = known(&tx)? {
-                return Ok(k);
+        // What stands before a session's id, in the table of sessions and in a key.
+        let (at, own) = (self.session_on(c, "")?, own_key(c, first, "claude", ""));
+        let look = |db: &Connection| -> rusqlite::Result<(Option<String>, Option<String>)> {
+            let known = "SELECT key FROM agents WHERE CASE WHEN ?3
+                           THEN substr(key,1,7)='allele:' AND substr(key,instr(key,'/')+1)=?1 ELSE key=?2 END
+                         ORDER BY key=?2 DESC,id LIMIT 1";
+            // By the workspace, because the id is another one after `/clear`. A session that joined as the agent of
+            // another workspace is a visitor here, and has no key of its own.
+            let joined = "SELECT a.key FROM sessions s JOIN agents a ON a.key=s.key
+                          WHERE length(?3)=8 AND length(s.claude_id)=length(?1)+36
+                            AND substr(s.claude_id,1,length(?1)+8)=?1||?3
+                            AND s.key=?2||substr(s.claude_id,length(?1)+1) ORDER BY a.id LIMIT 1";
+            let known = db.query_row(known, params![w, new, first], |r| r.get(0)).optional()?;
+            let mut joined = db.query_row(joined, [&*at, &*own, w], |r| r.get(0)).optional()?;
+            if known.is_none() && joined.is_none() {
+                // One from before there was that table. If there is none, no write is begun for it.
+                if let Some(s) = c.session.as_ref().filter(|s| s.len() == 36 && s.get(..8) == Some(w)) {
+                    let key = format!("{own}{s}");
+                    joined = find(db, &key)?.map(|_| key);
+                }
             }
-            tx.execute("UPDATE agents SET key=?2 WHERE key=?1", [&old, &new])?;
-            tx.execute("UPDATE sessions SET key=?2 WHERE key=?1", [&old, &new])?;
-            tx.commit()?;
+            Ok((known, joined))
+        };
+        match look(&self.db)? {
+            (Some(_), Some(k)) | (Some(k), None) => return Ok(k),
+            (None, None) => return Ok(new),
+            (None, Some(_)) => {}
         }
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        // Somebody else may have done it while this waited for the lock.
+        let old = match look(&tx)? {
+            (Some(_), Some(k)) | (Some(k), None) => return Ok(k),
+            (None, None) => return Ok(new),
+            (None, Some(old)) => old,
+        };
+        tx.execute("UPDATE agents SET key=?2 WHERE key=?1", [&old, &new])?;
+        tx.execute("UPDATE sessions SET key=?2 WHERE key=?1", [&old, &new])?;
+        tx.commit()?;
         Ok(new)
     }
 
