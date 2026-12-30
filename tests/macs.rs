@@ -1449,7 +1449,12 @@ fn alone_every_output_exit_code_and_row_is_the_same_as_in_the_last_release() {
         let mut c = f.plain(bin, &["mcp"]);
         c.env("FLOOR_AGENT", "a");
         let mut m = Mcp::start(c);
-        said.push(m.ask("initialize", json!({})).to_string());
+        // Its own number is the one thing that has to differ.
+        let mut hello = m.ask("initialize", json!({}));
+        let version = hello["serverInfo"]["version"].take();
+        let own = if bin == old { "0.8.0" } else { env!("CARGO_PKG_VERSION") };
+        assert_eq!(version, own);
+        said.push(hello.to_string());
         said.push(m.ask("tools/list", json!({})).to_string());
         said.push(no_times(&format!("{:?}", m.call("floor_brief", json!({})))));
         m.end();
